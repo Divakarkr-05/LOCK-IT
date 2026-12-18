@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from app.schemas.analysis import (
     AdInfo,
@@ -165,11 +165,14 @@ def compute_ad_score_and_category(
     url_result: UrlAnalysisResult | None,
     ai_warnings: list[Finding],
     reputation: ReputationResult,
+    additional_url_warnings: list[Finding] | None = None,
 ) -> tuple[int, RiskCategory, RiskLevelBadge, list[Finding], list[ScoreComponent]]:
-    """Compute unified 0-100 risk score and category for an advertisement (image/text + optional URL)."""
+    """Compute unified 0-100 risk score and category for an advertisement (image/text + optional URL(s))."""
     combined_warnings = list(ad_result.warning_signs)
     if url_result:
         combined_warnings.extend(url_result.warning_signs)
+    if additional_url_warnings:
+        combined_warnings.extend(additional_url_warnings)
     combined_warnings.extend(ai_warnings)
 
     final_score, warning_signs, score_components = _aggregate_findings_and_reputation(
@@ -190,8 +193,21 @@ def compute_ad_score_and_category(
     elif final_score >= 30:
         category = "SUSPICIOUS"
         badge = "medium"
-    elif ad_result.ad_info.has_image and not ad_result.ad_info.image_analyzed_by_ai:
+    elif ad_result.ad_info.has_image and not ad_result.ad_info.image_analyzed_by_ai or (
+        url_result
+        and reputation.status == "error"
+        and not url_result.is_known_official_brand_domain
+    ):
         final_score = max(final_score, 35)
+        category = "UNABLE TO VERIFY"
+        badge = "unknown"
+    elif (
+        url_result
+        and not reputation.verified
+        and url_result.domain_info.scheme_inferred
+        and not url_result.is_known_official_brand_domain
+    ):
+        final_score = max(final_score, 30)
         category = "UNABLE TO VERIFY"
         badge = "unknown"
     else:
@@ -273,7 +289,7 @@ def build_analysis_response(
             score_breakdown=score_components,
         ),
         recommended_actions=recommended_actions,
-        analyzed_at=datetime.now(timezone.utc).isoformat(),
+        analyzed_at=datetime.now(UTC).isoformat(),
     )
 
 
@@ -298,7 +314,7 @@ def build_ad_analysis_response(
     verified_checks: list[str] = []
     if ad_info.has_image:
         verified_checks.append(
-            f"Validated uploaded screenshot ({ad_info.image_mime_type}) in memory without writing to disk."
+            f"Validated uploaded screenshot ({ad_info.image_mime_type}) in temporary storage that was immediately deleted."
         )
     if url_result:
         verified_checks.append(
@@ -365,5 +381,5 @@ def build_ad_analysis_response(
             score_breakdown=score_components,
         ),
         recommended_actions=recommended_actions,
-        analyzed_at=datetime.now(timezone.utc).isoformat(),
+        analyzed_at=datetime.now(UTC).isoformat(),
     )

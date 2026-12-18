@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import ipaddress
 import time
 from collections import defaultdict, deque
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from threading import Lock
-from typing import AsyncIterator
 
 from fastapi import HTTPException, Request
 
@@ -13,6 +15,22 @@ from app.config import Settings
 from app.services.security_monitor import log_security_event, security_metrics
 
 DAY_SECONDS = 86400.0
+MAX_TRACKED_IP_KEYS = 10000
+
+
+def _anonymize_ip_for_log(client_ip: str) -> str:
+    """Return a short non-reversible hash for rate-limit log correlation without storing raw IPs."""
+    return hashlib.sha256(client_ip.encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+
+def _validate_ip_token(raw: str) -> str | None:
+    candidate = raw.strip()
+    if not candidate:
+        return None
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return None
 
 
 class RateLimitAndQuotaManager:
@@ -42,14 +60,38 @@ class RateLimitAndQuotaManager:
         if trust_proxy_headers:
             forwarded = request.headers.get("x-forwarded-for", "")
             if forwarded:
-                first_ip = forwarded.split(",")[0].strip()
-                if first_ip:
-                    return first_ip
+                # Use rightmost valid hop so client-spoofed leftmost entries cannot bypass limits.
+                for token in reversed(forwarded.split(",")):
+                    valid_ip = _validate_ip_token(token)
+                    if valid_ip is not None:
+                        return valid_ip
+            real_ip = _validate_ip_token(request.headers.get("x-real-ip", ""))
+            if real_ip is not None:
+                return real_ip
         return request.client.host if request.client else "unknown"
 
     def _prune_deque(self, dq: deque[float], cutoff: float) -> None:
         while dq and dq[0] <= cutoff:
             dq.popleft()
+
+    def _evict_if_over_capacity(self, window_cutoff: float) -> None:
+        if len(self._ip_windows) <= MAX_TRACKED_IP_KEYS:
+            return
+        # First drop stale/empty keys.
+        stale_keys = [
+            k for k, v in self._ip_windows.items() if not v or v[-1] <= window_cutoff
+        ]
+        for stale in stale_keys:
+            del self._ip_windows[stale]
+        # If still over cap during an active distributed flood, evict oldest-activity entries.
+        if len(self._ip_windows) > MAX_TRACKED_IP_KEYS:
+            overflow = len(self._ip_windows) - MAX_TRACKED_IP_KEYS
+            oldest_keys = sorted(
+                self._ip_windows.keys(),
+                key=lambda k: self._ip_windows[k][-1] if self._ip_windows[k] else 0.0,
+            )[:overflow]
+            for old_key in oldest_keys:
+                del self._ip_windows[old_key]
 
     def check_and_record(
         self,
@@ -67,14 +109,16 @@ class RateLimitAndQuotaManager:
         day_cutoff = now - DAY_SECONDS
 
         with self._lock:
-            # Prune expired IP entries periodically
             key = (bucket, client_ip)
             ip_dq = self._ip_windows[key]
             self._prune_deque(ip_dq, window_cutoff)
             if len(ip_dq) >= per_ip_limit:
                 retry_after = max(1, int(window_seconds - (now - ip_dq[0])))
                 security_metrics.increment("rate_limited_requests")
-                log_security_event("rate_limit_exceeded", f"bucket={bucket} ip={client_ip}")
+                log_security_event(
+                    "rate_limit_exceeded",
+                    f"bucket={bucket} client={_anonymize_ip_for_log(client_ip)}",
+                )
                 raise HTTPException(
                     status_code=429,
                     detail="Too many requests from your connection. Please wait a moment and try again.",
@@ -108,11 +152,23 @@ class RateLimitAndQuotaManager:
             else:
                 self._global_scans.append(now)
 
-            # Bound memory for inactive IPs
-            if len(self._ip_windows) > 5000:
-                stale_keys = [k for k, v in self._ip_windows.items() if not v or v[-1] <= window_cutoff]
-                for stale in stale_keys[:1000]:
-                    del self._ip_windows[stale]
+            self._evict_if_over_capacity(window_cutoff)
+
+    def check_and_record_ai_quota(self, *, bucket: str, global_ai_quota: int) -> None:
+        """Charge an outbound Gemini AI call on non-chat endpoints against the global daily AI quota."""
+        now = time.monotonic()
+        day_cutoff = now - DAY_SECONDS
+        with self._lock:
+            self._prune_deque(self._global_ai, day_cutoff)
+            if len(self._global_ai) >= global_ai_quota:
+                security_metrics.increment("rate_limited_requests")
+                log_security_event("global_ai_quota_exceeded", f"bucket={bucket}")
+                raise HTTPException(
+                    status_code=429,
+                    detail="Daily AI usage capacity has been reached. Please try again later.",
+                    headers={"Retry-After": "3600"},
+                )
+            self._global_ai.append(now)
 
     @asynccontextmanager
     async def acquire_concurrency_slot(
@@ -151,6 +207,27 @@ class RateLimitAndQuotaManager:
                 self._active_requests = max(0, self._active_requests - 1)
                 if is_ai_call:
                     self._active_ai_requests = max(0, self._active_ai_requests - 1)
+
+    @asynccontextmanager
+    async def acquire_ai_slot(self, *, max_concurrent_ai_requests: int) -> AsyncIterator[None]:
+        """Acquire an AI-only concurrency slot when already holding a global request slot."""
+        with self._lock:
+            if self._active_ai_requests >= max_concurrent_ai_requests:
+                security_metrics.increment("rate_limited_requests")
+                log_security_event("concurrency_limit_exceeded", "scope=ai")
+                raise HTTPException(
+                    status_code=429,
+                    detail="AI analysis is handling several requests right now. Please try again in a few seconds.",
+                    headers={"Retry-After": "5"},
+                )
+            self._active_ai_requests += 1
+
+        try:
+            await asyncio.sleep(0)
+            yield
+        finally:
+            with self._lock:
+                self._active_ai_requests = max(0, self._active_ai_requests - 1)
 
 
 rate_limiter = RateLimitAndQuotaManager()

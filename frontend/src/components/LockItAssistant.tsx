@@ -3,6 +3,10 @@ import { Loader2, Lock, MessageCircle, SendHorizontal, X } from 'lucide-react';
 import { ApiError, sendChatMessage } from '../services/api';
 import type { AnalyzeResponse, ChatMessage } from '../types/analysis';
 
+interface StoredChatMessage extends ChatMessage {
+  id: string;
+}
+
 interface LockItAssistantProps {
   latestScan: AnalyzeResponse | null;
 }
@@ -63,7 +67,7 @@ function getScanLabel(scan: AnalyzeResponse): string {
 
 export function LockItAssistant({ latestScan }: LockItAssistantProps) {
   const [isOpen, setIsOpen] = useState(false);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messages, setMessages] = useState<StoredChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -73,13 +77,29 @@ export function LockItAssistant({ latestScan }: LockItAssistantProps) {
   const [hasUnreadScanHint, setHasUnreadScanHint] = useState(false);
 
   const triggerButtonRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const lastSeenScanTimeRef = useRef<string | null>(null);
+  const isOpenRef = useRef(isOpen);
+  const messageIdCounterRef = useRef(0);
+  const activeChatRequestRef = useRef<AbortController | null>(null);
 
-  // Sync automatically whenever a new website or ad scan finishes.
+  useEffect(() => {
+    isOpenRef.current = isOpen;
+  }, [isOpen]);
+
+  useEffect(() => {
+    return () => {
+      activeChatRequestRef.current?.abort();
+    };
+  }, []);
+
+  // Sync only when latestScan actually changes so toggling the drawer preserves API follow-ups.
   useEffect(() => {
     if (!latestScan) {
+      lastSeenScanTimeRef.current = null;
+      setHasUnreadScanHint(false);
       setSuggestedQuestions(getSuggestedQuestionsForScan(null));
       return;
     }
@@ -88,17 +108,18 @@ export function LockItAssistant({ latestScan }: LockItAssistantProps) {
 
     if (lastSeenScanTimeRef.current !== latestScan.analyzed_at) {
       lastSeenScanTimeRef.current = latestScan.analyzed_at;
-      if (!isOpen) {
+      if (!isOpenRef.current) {
         setHasUnreadScanHint(true);
       }
     }
-  }, [latestScan, isOpen]);
+  }, [latestScan]);
 
-  // Move focus into chat input when opened and allow Escape to close cleanly.
+  // Move focus into chat input, trap focus inside dialog, and allow Escape to close cleanly.
   useEffect(() => {
     if (!isOpen) return;
 
     setHasUnreadScanHint(false);
+    setError(null);
     const focusTimer = window.setTimeout(() => {
       inputRef.current?.focus();
     }, 60);
@@ -107,6 +128,24 @@ export function LockItAssistant({ latestScan }: LockItAssistantProps) {
       if (e.key === 'Escape') {
         setIsOpen(false);
         triggerButtonRef.current?.focus();
+        return;
+      }
+      if (e.key === 'Tab' && dialogRef.current) {
+        const focusable = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
 
@@ -132,31 +171,54 @@ export function LockItAssistant({ latestScan }: LockItAssistantProps) {
     const trimmed = (overrideText ?? input).trim();
     if (!trimmed || loading) return;
 
-    const nextHistory = [...messages, { role: 'user' as const, content: trimmed }];
-    setMessages(nextHistory);
+    activeChatRequestRef.current?.abort();
+    const controller = new AbortController();
+    activeChatRequestRef.current = controller;
+
+    const userMsgId = `msg-${++messageIdCounterRef.current}`;
+    const historyPayload: ChatMessage[] = messages
+      .slice(-10)
+      .map(({ role, content }) => ({ role, content }));
+
+    setMessages((prev) => [...prev, { id: userMsgId, role: 'user', content: trimmed }]);
     if (!overrideText) setInput('');
     setLoading(true);
     setError(null);
 
     try {
-      const response = await sendChatMessage({
-        message: trimmed,
-        history: messages.slice(-10),
-        scanContext: latestScan,
-      });
+      const response = await sendChatMessage(
+        {
+          message: trimmed,
+          history: historyPayload,
+          scanContext: latestScan,
+        },
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
 
-      setMessages((prev) => [...prev, { role: 'assistant', content: response.reply }]);
+      const assistantMsgId = `msg-${++messageIdCounterRef.current}`;
+      setMessages((prev) => [
+        ...prev,
+        { id: assistantMsgId, role: 'assistant', content: response.reply },
+      ]);
       if (response.suggested_questions.length > 0) {
         setSuggestedQuestions(response.suggested_questions);
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      // Roll back the failed optimistic turn and restore it to the input for easy retry.
+      setMessages((prev) => prev.filter((msg) => msg.id !== userMsgId));
+      setInput(trimmed);
       if (err instanceof ApiError) {
         setError(err.message);
       } else {
         setError('Could not reach LOCK-IT Assistant right now. Please try again.');
       }
     } finally {
-      setLoading(false);
+      if (activeChatRequestRef.current === controller) {
+        activeChatRequestRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -197,6 +259,7 @@ export function LockItAssistant({ latestScan }: LockItAssistantProps) {
           />
 
           <section
+            ref={dialogRef}
             role="dialog"
             aria-modal="true"
             aria-labelledby="lockit-assistant-title"
@@ -254,9 +317,9 @@ export function LockItAssistant({ latestScan }: LockItAssistantProps) {
                 </ul>
               </div>
 
-              {messages.map((msg, idx) => (
+              {messages.map((msg) => (
                 <div
-                  key={idx}
+                  key={msg.id}
                   className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
                 >
                   <div

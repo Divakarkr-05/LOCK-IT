@@ -29,9 +29,8 @@ app.add_middleware(
 CSP_POLICY = (
     "default-src 'self'; "
     "script-src 'self'; "
-    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-    "font-src 'self' https://fonts.gstatic.com; "
-    "img-src 'self' blob: data:; "
+    "style-src 'self'; "
+    "img-src 'self' data:; "
     "connect-src 'self'; "
     "frame-ancestors 'none'; "
     "base-uri 'self'; "
@@ -45,12 +44,15 @@ async def enforce_https_and_security_headers(request: Request, call_next) -> Res
     settings_provider = app.dependency_overrides.get(get_settings, get_settings)
     current_settings = settings_provider()
 
-    # Enforce HTTPS in production
+    # Enforce HTTPS in production; only trust X-Forwarded-Proto behind a trusted proxy.
     if current_settings.should_enforce_https:
-        proto = (
-            request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
-            or request.url.scheme.lower()
-        )
+        if current_settings.trust_proxy_headers:
+            proto = (
+                request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+                or request.url.scheme.lower()
+            )
+        else:
+            proto = request.url.scheme.lower()
         if proto != "https":
             log_security_event("insecure_http_blocked_in_prod", f"path={request.url.path}")
             if request.method in ("GET", "HEAD"):

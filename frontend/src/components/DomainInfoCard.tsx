@@ -87,7 +87,9 @@ export function DomainInfoCard({ domainInfo }: DomainInfoCardProps) {
         <StatusRow label="Uses raw numbers instead of a name" yes={domainInfo.is_ip_address} />
         <StatusRow label="Shortened link" yes={domainInfo.is_url_shortener} />
         <StatusRow label="Disguised lookalike letters" yes={domainInfo.is_punycode} />
-        <StatusRow label="Private or device address" yes={domainInfo.is_private_or_local} />
+        <span className="inline-flex items-center rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-3 py-1.5 text-sm font-bold text-[#334155]">
+          Private or local addresses: Blocked automatically
+        </span>
       </div>
 
       <div className="mt-5 flex items-start gap-2.5 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 text-sm leading-relaxed text-[#475569]">

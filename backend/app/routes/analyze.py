@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 
 from app.config import Settings, get_settings
@@ -8,6 +10,7 @@ from app.schemas.analysis import (
     AnalyzeResponse,
     ChatRequest,
     ChatResponse,
+    Finding,
     ReputationResult,
 )
 from app.services.ad_analyzer import (
@@ -133,7 +136,8 @@ async def analyze_url(
     ):
         security_metrics.increment("url_scans")
         try:
-            url_result = analyze_url_patterns(
+            url_result = await asyncio.to_thread(
+                analyze_url_patterns,
                 payload.url,
                 max_length=settings.max_url_length,
                 check_dns=settings.enable_dns_ssrf_check,
@@ -155,17 +159,37 @@ async def analyze_url(
             compute_score_and_category(url_result=url_result, reputation=reputation)
         )
 
-        ai_analysis = await generate_ai_assessment(
-            api_key=settings.gemini_api_key,
-            model=settings.gemini_model,
-            risk_score=risk_score,
-            risk_category=risk_category,
-            domain_info=url_result.domain_info,
-            warning_signs=warning_signs,
-            security_observations=url_result.security_observations,
-            reputation=reputation,
-            timeout_seconds=settings.api_timeout_seconds,
-        )
+        if settings.gemini_api_key.strip():
+            rate_limiter.check_and_record_ai_quota(
+                bucket="url",
+                global_ai_quota=settings.global_daily_ai_quota,
+            )
+            async with rate_limiter.acquire_ai_slot(
+                max_concurrent_ai_requests=settings.max_concurrent_ai_requests,
+            ):
+                ai_analysis = await generate_ai_assessment(
+                    api_key=settings.gemini_api_key,
+                    model=settings.gemini_model,
+                    risk_score=risk_score,
+                    risk_category=risk_category,
+                    domain_info=url_result.domain_info,
+                    warning_signs=warning_signs,
+                    security_observations=url_result.security_observations,
+                    reputation=reputation,
+                    timeout_seconds=settings.api_timeout_seconds,
+                )
+        else:
+            ai_analysis = await generate_ai_assessment(
+                api_key=settings.gemini_api_key,
+                model=settings.gemini_model,
+                risk_score=risk_score,
+                risk_category=risk_category,
+                domain_info=url_result.domain_info,
+                warning_signs=warning_signs,
+                security_observations=url_result.security_observations,
+                reputation=reputation,
+                timeout_seconds=settings.api_timeout_seconds,
+            )
 
         return build_analysis_response(
             url_result=url_result,
@@ -205,7 +229,7 @@ async def analyze_advertisement(
         image_mime: str | None = None
         image_filename: str | None = None
 
-        if image is not None and image.filename:
+        if image is not None and (image.filename or (image.size is not None and image.size > 0)):
             try:
                 image_bytes, image_mime, image_filename = await process_uploaded_image(
                     upload=image,
@@ -238,7 +262,8 @@ async def analyze_advertisement(
         url_result: UrlAnalysisResult | None = None
         if cleaned_url:
             try:
-                url_result = analyze_url_patterns(
+                url_result = await asyncio.to_thread(
+                    analyze_url_patterns,
                     cleaned_url,
                     max_length=settings.max_url_length,
                     check_dns=settings.enable_dns_ssrf_check,
@@ -247,7 +272,8 @@ async def analyze_advertisement(
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
         elif ad_result.primary_url_to_check:
             try:
-                url_result = analyze_url_patterns(
+                url_result = await asyncio.to_thread(
+                    analyze_url_patterns,
                     ad_result.primary_url_to_check,
                     max_length=settings.max_url_length,
                     check_dns=settings.enable_dns_ssrf_check,
@@ -270,19 +296,104 @@ async def analyze_advertisement(
                 summary="No destination URL was available for Google Safe Browsing verification.",
             )
 
-        ai_analysis, ai_warnings, ai_tactics, ai_brands, extracted_image_text = (
-            await analyze_advertisement_with_ai(
-                api_key=settings.gemini_api_key,
-                model=settings.gemini_model,
-                ad_text=cleaned_text,
-                image_bytes=image_bytes,
-                image_mime=image_mime,
-                ad_result=ad_result,
-                url_result=url_result,
-                reputation=reputation,
+        # Also inspect up to 2 additional unique extracted URLs in multi-URL ads.
+        additional_url_warnings: list[Finding] = []
+        primary_seen = {
+            u for u in (cleaned_url, ad_result.primary_url_to_check) if u
+        }
+        if url_result is not None:
+            primary_seen.add(url_result.domain_info.normalized_url)
+        extra_candidates: list[str] = []
+        for candidate in ad_result.extracted_urls:
+            if candidate not in primary_seen and candidate not in extra_candidates:
+                extra_candidates.append(candidate)
+            if len(extra_candidates) >= 2:
+                break
+
+        for idx, extra_url in enumerate(extra_candidates, start=2):
+            try:
+                extra_result = await asyncio.to_thread(
+                    analyze_url_patterns,
+                    extra_url,
+                    max_length=settings.max_url_length,
+                    check_dns=settings.enable_dns_ssrf_check,
+                )
+            except UrlValidationError:
+                additional_url_warnings.append(
+                    Finding(
+                        id=f"ad_blocked_extra_url_{idx}",
+                        title=f"Additional ad link (#{idx}) uses a blocked or unsafe target",
+                        description=(
+                            "Another link embedded inside the advertisement targeted a disallowed scheme, "
+                            "private/local address, or invalid destination and was blocked without connecting."
+                        ),
+                        severity="high",
+                        source="VERIFIED",
+                        category="ssrf_protection",
+                        score_impact=30,
+                        evidence=f"Embedded link #{idx} rejected by URL safety validation",
+                    )
+                )
+                continue
+
+            extra_rep = await check_url_reputation(
+                normalized_url=extra_result.domain_info.normalized_url,
+                api_key=settings.google_safe_browsing_api_key,
+                is_private_or_local=extra_result.domain_info.is_private_or_local,
                 timeout_seconds=settings.api_timeout_seconds,
             )
-        )
+            if extra_rep.status == "threat_detected" and reputation.status != "threat_detected":
+                reputation = extra_rep
+            extra_host = extra_result.domain_info.registrable_domain or extra_result.domain_info.host
+            for w in extra_result.warning_signs:
+                additional_url_warnings.append(
+                    Finding(
+                        id=f"extra_url_{idx}_{w.id}",
+                        title=f"[Link #{idx}: {extra_host}] {w.title}",
+                        description=w.description,
+                        severity=w.severity,
+                        source=w.source,
+                        category=w.category,
+                        score_impact=w.score_impact,
+                        evidence=w.evidence,
+                    )
+                )
+
+        if settings.gemini_api_key.strip():
+            rate_limiter.check_and_record_ai_quota(
+                bucket="ad",
+                global_ai_quota=settings.global_daily_ai_quota,
+            )
+            async with rate_limiter.acquire_ai_slot(
+                max_concurrent_ai_requests=settings.max_concurrent_ai_requests,
+            ):
+                ai_analysis, ai_warnings, ai_tactics, ai_brands, extracted_image_text = (
+                    await analyze_advertisement_with_ai(
+                        api_key=settings.gemini_api_key,
+                        model=settings.gemini_model,
+                        ad_text=cleaned_text,
+                        image_bytes=image_bytes,
+                        image_mime=image_mime,
+                        ad_result=ad_result,
+                        url_result=url_result,
+                        reputation=reputation,
+                        timeout_seconds=settings.api_timeout_seconds,
+                    )
+                )
+        else:
+            ai_analysis, ai_warnings, ai_tactics, ai_brands, extracted_image_text = (
+                await analyze_advertisement_with_ai(
+                    api_key=settings.gemini_api_key,
+                    model=settings.gemini_model,
+                    ad_text=cleaned_text,
+                    image_bytes=image_bytes,
+                    image_mime=image_mime,
+                    ad_result=ad_result,
+                    url_result=url_result,
+                    reputation=reputation,
+                    timeout_seconds=settings.api_timeout_seconds,
+                )
+            )
 
         if image_bytes is not None and ai_analysis.status == "completed":
             ad_result.ad_info.image_analyzed_by_ai = True
@@ -301,6 +412,7 @@ async def analyze_advertisement(
                 url_result=url_result,
                 ai_warnings=ai_warnings,
                 reputation=reputation,
+                additional_url_warnings=additional_url_warnings,
             )
         )
 

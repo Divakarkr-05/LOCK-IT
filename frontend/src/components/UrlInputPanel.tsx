@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 import {
   AlertCircle,
   Globe,
@@ -53,8 +60,14 @@ export function UrlInputPanel({
   adSamples,
 }: UrlInputPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const urlTabRef = useRef<HTMLButtonElement | null>(null);
+  const adTabRef = useRef<HTMLButtonElement | null>(null);
   const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
   const [localFileError, setLocalFileError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLocalFileError(null);
+  }, [mode]);
 
   useEffect(() => {
     if (!adImage) {
@@ -96,7 +109,24 @@ export function UrlInputPanel({
     onSubmitAd();
   };
 
-  const combinedError = localFileError ?? error;
+  const handleTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const nextMode: AnalysisMode = mode === 'url' ? 'advertisement' : 'url';
+      onModeChange(nextMode);
+      (nextMode === 'url' ? urlTabRef : adTabRef).current?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      onModeChange('url');
+      urlTabRef.current?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      onModeChange('advertisement');
+      adTabRef.current?.focus();
+    }
+  };
+
+  const combinedError = mode === 'advertisement' ? (localFileError ?? error) : error;
 
   return (
     <section className="rounded-2xl border-2 border-[#CBD5E1] bg-white p-6 sm:p-8">
@@ -120,11 +150,16 @@ export function UrlInputPanel({
         className="mb-6 grid grid-cols-1 gap-3 sm:grid-cols-2"
       >
         <button
+          ref={urlTabRef}
+          id="tab-url"
           type="button"
           role="tab"
           aria-selected={mode === 'url'}
+          aria-controls="panel-url"
+          tabIndex={mode === 'url' ? 0 : -1}
           disabled={loading}
           onClick={() => onModeChange('url')}
+          onKeyDown={handleTabKeyDown}
           className={`flex min-h-[54px] items-center justify-center gap-2.5 rounded-xl border-2 px-5 py-3 text-base font-bold transition-colors ${
             mode === 'url'
               ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
@@ -136,11 +171,16 @@ export function UrlInputPanel({
         </button>
 
         <button
+          ref={adTabRef}
+          id="tab-advertisement"
           type="button"
           role="tab"
           aria-selected={mode === 'advertisement'}
+          aria-controls="panel-advertisement"
+          tabIndex={mode === 'advertisement' ? 0 : -1}
           disabled={loading}
           onClick={() => onModeChange('advertisement')}
+          onKeyDown={handleTabKeyDown}
           className={`flex min-h-[54px] items-center justify-center gap-2.5 rounded-xl border-2 px-5 py-3 text-base font-bold transition-colors ${
             mode === 'advertisement'
               ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
@@ -153,7 +193,7 @@ export function UrlInputPanel({
       </div>
 
       {mode === 'url' ? (
-        <>
+        <div id="panel-url" role="tabpanel" aria-labelledby="tab-url">
           <form onSubmit={handleUrlFormSubmit} className="space-y-3">
             <label htmlFor="website-url-input" className="block text-base font-bold text-[#0F172A]">
               Website address to check
@@ -229,9 +269,9 @@ export function UrlInputPanel({
               </div>
             </div>
           )}
-        </>
+        </div>
       ) : (
-        <>
+        <div id="panel-advertisement" role="tabpanel" aria-labelledby="tab-advertisement">
           <form onSubmit={handleAdFormSubmit} className="space-y-5">
             <div>
               <label htmlFor="ad-text-input" className="mb-2 block text-base font-bold text-[#0F172A]">
@@ -389,7 +429,7 @@ export function UrlInputPanel({
               </div>
             </div>
           )}
-        </>
+        </div>
       )}
 
       {combinedError && (
