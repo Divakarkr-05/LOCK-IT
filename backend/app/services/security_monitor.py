@@ -6,10 +6,7 @@ from dataclasses import dataclass, field
 from threading import Lock
 from urllib.parse import urlsplit
 
-_SECRET_PATTERN = re.compile(
-    r"(AIza[0-9A-Za-z_-]{16,}|Bearer\s+[A-Za-z0-9._-]+|key=[A-Za-z0-9_-]{10,})",
-    re.IGNORECASE,
-)
+from app.services.prompt_guard import redact_secrets
 
 logger = logging.getLogger("lockit.security")
 if not logger.handlers:
@@ -23,7 +20,7 @@ if not logger.handlers:
 def sanitize_for_log(value: str, max_len: int = 120) -> str:
     """Strip secrets, control chars, and long query payloads before logging."""
     cleaned = re.sub(r"[\r\n\t]+", " ", value).strip()
-    cleaned = _SECRET_PATTERN.sub("[REDACTED]", cleaned)
+    cleaned = redact_secrets(cleaned)
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len] + "..."
     return cleaned

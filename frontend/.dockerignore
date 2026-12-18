@@ -1,0 +1,12 @@
+.env
+.env.*
+node_modules
+dist
+dist-ssr
+.vite
+*.local
+*.log
+src/**/__tests__
+src/test
+vitest.config.ts
+eslint.config.js

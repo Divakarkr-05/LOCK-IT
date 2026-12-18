@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ipaddress
 import math
 import re
 from dataclasses import dataclass
@@ -9,6 +8,7 @@ from urllib.parse import urlsplit, urlunsplit
 import tldextract
 
 from app.schemas.analysis import DomainInfo, Finding
+from app.services.prompt_guard import redact_secrets
 from app.services.security_monitor import log_security_event, sanitize_url_for_log, security_metrics
 from app.services.ssrf_guard import SsrfProtectionError, assert_safe_url_target, parse_ip_literal
 
@@ -87,10 +87,10 @@ SUSPICIOUS_TLDS = {
 # Brand name -> official registrable domains (keep focused on high-phishing targets).
 PROTECTED_BRANDS: dict[str, set[str]] = {
     "paypal": {"paypal.com", "paypal.me"},
-    "google": {"google.com", "google.co.uk", "google.co.in", "accounts.google.com", "gmail.com", "youtube.com"},
+    "google": {"google.com", "google.co.uk", "google.co.in", "gmail.com", "youtube.com"},
     "microsoft": {"microsoft.com", "live.com", "outlook.com", "office.com", "microsoftonline.com", "azure.com"},
     "apple": {"apple.com", "icloud.com"},
-    "amazon": {"amazon.com", "amazon.in", "amazon.co.uk", "amazon.de", "amazon.ca", "aws.amazon.com"},
+    "amazon": {"amazon.com", "amazon.in", "amazon.co.uk", "amazon.de", "amazon.ca"},
     "netflix": {"netflix.com"},
     "facebook": {"facebook.com", "fb.com", "meta.com"},
     "instagram": {"instagram.com"},
@@ -117,6 +117,72 @@ PROTECTED_BRANDS: dict[str, set[str]] = {
     "coinmarketcap": {"coinmarketcap.com"},
     "okta": {"okta.com"},
     "docusign": {"docusign.com", "docusign.net"},
+}
+
+BRAND_LURE_AFFIXES = {
+    "my",
+    "web",
+    "app",
+    "online",
+    "official",
+    "help",
+    "care",
+    "team",
+    "service",
+    "services",
+    "desk",
+    "info",
+    "mail",
+    "id",
+    "cloud",
+    "store",
+    "shop",
+    "careers",
+    "career",
+    "offer",
+    "grant",
+    "claim",
+    "airdrop",
+    "parcel",
+    "delivery",
+    "notice",
+    "fee",
+    "bonus",
+    "prize",
+    "reward",
+    "free",
+    "win",
+    "hr",
+    "job",
+    "jobs",
+    "bank",
+    "pay",
+    "card",
+    "portal",
+    "support",
+    "verify",
+    "secure",
+    "security",
+    "login",
+    "signin",
+    "account",
+    "update",
+    "billing",
+    "payment",
+    "invoice",
+    "wallet",
+    "auth",
+    "reset",
+    "refund",
+    "confirm",
+    "alert",
+    "center",
+    "check",
+    "track",
+    "tracking",
+    "express",
+    "student",
+    "hiring",
 }
 
 SENSITIVE_KEYWORDS = {
@@ -243,54 +309,103 @@ def _normalize_homoglyphs(label: str) -> str:
     return lowered
 
 
-def _parse_ip_address(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    cleaned = host.strip("[]")
+def _matches_brand_in_sld(brand: str, sld_tokens: list[str], sld_plain: str, sld_homoglyph: str) -> tuple[bool, bool]:
+    """
+    Detect brand impersonation inside a registrable domain SLD without flagging
+    benign English words (e.g., 'startups', 'groups', 'purchase', 'pineapple').
+
+    Returns (matched, via_homoglyph).
+    """
+    norm_tokens = [_normalize_homoglyphs(tok) for tok in sld_tokens]
+
+    # Exact token match (handles hyphenated domains like paypa1-secure-verify.xyz)
+    if brand in sld_tokens:
+        return True, False
+    if brand in norm_tokens:
+        return True, True
+
+    # Exact full SLD match (handles paypa1.com, rnicrosoft.com)
+    if sld_plain == brand:
+        return True, False
+    if sld_homoglyph == brand:
+        return True, True
+
+    # Compound affix match: only flag if the remainder outside the brand consists of known lure words
+    # (catches paypalsecure, myupslogin, applegrant, while ignoring startups, purchase, pineapple).
+    for source_text, is_homoglyph in ((sld_plain, False), (sld_homoglyph, True)):
+        if brand not in source_text:
+            continue
+        start = 0
+        while True:
+            idx = source_text.find(brand, start)
+            if idx == -1:
+                break
+            prefix = source_text[:idx]
+            suffix = source_text[idx + len(brand) :]
+            if _is_lure_affix_sequence(prefix) and _is_lure_affix_sequence(suffix):
+                return True, is_homoglyph
+            start = idx + 1
+
+    return False, False
+
+
+def _is_lure_affix_sequence(text: str) -> bool:
+    """Return True if text is empty or composed purely of concatenated lure/phishing words or digits."""
+    if not text:
+        return True
+    cleaned = re.sub(r"\d+", "", text)
+    if not cleaned:
+        return True
+    # Greedy DP segmentation against BRAND_LURE_AFFIXES.
+    n = len(cleaned)
+    dp = [False] * (n + 1)
+    dp[0] = True
+    for i in range(1, n + 1):
+        for j in range(max(0, i - 14), i):
+            if dp[j] and cleaned[j:i] in BRAND_LURE_AFFIXES:
+                dp[i] = True
+                break
+    return dp[n]
+
+
+def _find_keyword_hits(text: str, keywords: set[str]) -> list[str]:
+    """Match keywords on non-alphanumeric boundaries to avoid substring false positives."""
+    hits: set[str] = set()
+    for kw in keywords:
+        if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", text):
+            hits.add(kw)
+    return sorted(hits)
+
+
+def strip_url_credentials(raw_url: str) -> str:
+    """Remove plaintext username/password userinfo from a URL before returning or forwarding it."""
+    candidate = raw_url.strip()
+    if not candidate or "@" not in candidate:
+        return candidate
+    has_scheme = bool(re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", candidate))
+    to_parse = candidate if has_scheme else f"https://{candidate}"
     try:
-        return ipaddress.ip_address(cleaned)
+        parsed = urlsplit(to_parse)
     except ValueError:
-        pass
-
-    # Detect integer IPv4 (e.g. 2130706433) or hex/octal IPv4 encodings.
-    if re.fullmatch(r"\d+", cleaned):
-        num = int(cleaned)
-        if 0 <= num <= 0xFFFFFFFF:
-            return ipaddress.IPv4Address(num)
-
-    if re.fullmatch(r"0x[0-9a-fA-F]+", cleaned):
-        num = int(cleaned, 16)
-        if 0 <= num <= 0xFFFFFFFF:
-            return ipaddress.IPv4Address(num)
-
-    parts = cleaned.split(".")
-    if len(parts) == 4 and all(re.fullmatch(r"(0x[0-9a-fA-F]+|0[0-7]*|[1-9]\d*|0)", p) for p in parts):
-        try:
-            octets = [int(p, 0) for p in parts]
-            if all(0 <= o <= 255 for o in octets):
-                return ipaddress.IPv4Address(bytes(octets))
-        except ValueError:
-            return None
-
-    return None
-
-
-def _is_private_or_local_host(host: str, ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None) -> bool:
-    if ip_obj is not None:
-        return (
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-            or ip_obj.is_unspecified
-        )
-    lowered = host.lower()
-    return (
-        lowered == "localhost"
-        or lowered.endswith(".localhost")
-        or lowered.endswith(".local")
-        or lowered.endswith(".internal")
-        or lowered.endswith(".arpa")
-    )
+        return candidate
+    if parsed.username is None and parsed.password is None:
+        return candidate
+    if not parsed.hostname:
+        return candidate
+    netloc_host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    try:
+        port_suffix = f":{parsed.port}" if parsed.port is not None else ""
+    except ValueError:
+        port_suffix = ""
+    sanitized_netloc = f"{netloc_host}{port_suffix}"
+    if has_scheme:
+        return urlunsplit((parsed.scheme, sanitized_netloc, parsed.path, parsed.query, parsed.fragment))
+    path_and_rest = parsed.path or ""
+    if parsed.query:
+        path_and_rest += f"?{parsed.query}"
+    if parsed.fragment:
+        path_and_rest += f"#{parsed.fragment}"
+    return f"{sanitized_netloc}{path_and_rest}"
 
 
 def validate_and_normalize_url(
@@ -353,17 +468,11 @@ def validate_and_normalize_url(
         if ".." in host or host.startswith("-") or host.endswith("-"):
             raise UrlValidationError("Domain name syntax is malformed.")
 
-    # Reconstruct normalized URL while preserving path/query for inspection (without fetching).
+    # Reconstruct normalized URL with any userinfo credentials stripped so secrets are never
+    # returned in responses or forwarded to Safe Browsing / Gemini.
     netloc_host = f"[{host}]" if ":" in host else host
-    userinfo = ""
-    if parsed.username is not None:
-        userinfo = parsed.username
-        if parsed.password is not None:
-            userinfo += f":{parsed.password}"
-        userinfo += "@"
-
     port_suffix = f":{parsed.port}" if parsed.port is not None else ""
-    normalized_netloc = f"{userinfo}{netloc_host}{port_suffix}"
+    normalized_netloc = f"{netloc_host}{port_suffix}"
     normalized_path = parsed.path or "/"
     normalized_url = urlunsplit((parsed.scheme.lower(), normalized_netloc, normalized_path, parsed.query, parsed.fragment))
 
@@ -476,26 +585,10 @@ def analyze_url_patterns(
             )
         )
 
-    # 2. SSRF / Private or Local network target
-    if is_private_or_local:
-        warning_signs.append(
-            Finding(
-                id="private_or_local_target",
-                title="Points to a private, local, or internal network address",
-                description=(
-                    "This URL targets a local machine or private network address rather than a public website. "
-                    "External links pointing to internal addresses can indicate an SSRF attempt or local router/device spoofing. "
-                    "LOCK-IT did not connect to this address."
-                ),
-                severity="high",
-                source="VERIFIED",
-                category="ssrf_protection",
-                score_impact=38,
-                evidence=f"Target host: {host}",
-            )
-        )
+    # Private, loopback, link-local, and cloud metadata destinations are already rejected
+    # with HTTP 422 by validate_and_normalize_url() -> assert_safe_url_target().
 
-    # 3. IP-based URLs
+    # 2. IP-based URLs
     if is_ip_address:
         is_obfuscated_ip = host != str(ip_obj)
         warning_signs.append(
@@ -515,8 +608,11 @@ def analyze_url_patterns(
             )
         )
 
-    # 4. Userinfo '@' deception
-    if parsed.username is not None:
+    # 4. Userinfo '@' deception (never include passwords in evidence)
+    if parsed.username is not None or parsed.password is not None:
+        safe_user = redact_secrets((parsed.username or "")[:60])
+        user_hint = f"preceded by '{safe_user}@'" if safe_user else "preceded by '@'"
+        cred_note = " (credentials stripped from normalized URL)" if parsed.password is not None else ""
         warning_signs.append(
             Finding(
                 id="userinfo_at_symbol",
@@ -529,7 +625,7 @@ def analyze_url_patterns(
                 source="VERIFIED",
                 category="url_structure",
                 score_impact=42,
-                evidence=f"Actual destination host is '{host}', preceded by '{parsed.username}@'",
+                evidence=f"Actual destination host is '{host}', {user_hint}{cred_note}",
             )
         )
 
@@ -571,6 +667,7 @@ def analyze_url_patterns(
 
     # 7. Brand Impersonation & Typosquatting checks (only when not an official domain)
     if not is_known_official_brand_domain and not is_ip_address and domain_sld:
+        sld_tokens = [tok for tok in domain_sld.split("-") if tok]
         sld_plain = domain_sld.replace("-", "")
         sld_homoglyph = _normalize_homoglyphs(sld_plain)
         sub_tokens = re.split(r"[.-]", subdomain) if subdomain else []
@@ -579,9 +676,11 @@ def analyze_url_patterns(
         impersonation_detected = False
 
         for brand, official_domains in PROTECTED_BRANDS.items():
-            # 7a. Exact brand keyword embedded inside an unrelated registrable domain (e.g., paypal-verify.com)
-            if brand in sld_plain or brand in sld_homoglyph:
-                via_homoglyph = brand not in sld_plain and brand in sld_homoglyph
+            # 7a. Exact token, exact SLD, or brand+lure compound inside an unrelated registrable domain
+            matched_sld, via_homoglyph = _matches_brand_in_sld(
+                brand, sld_tokens, sld_plain, sld_homoglyph
+            )
+            if matched_sld:
                 warning_signs.append(
                     Finding(
                         id=f"brand_impersonation_{brand}",
@@ -602,7 +701,10 @@ def analyze_url_patterns(
                 break
 
             # 7b. Brand name placed in subdomain while actual domain is different (e.g. paypal.com.verify-user.xyz)
-            if brand in sub_tokens or any(official in sub_joined for official in official_domains):
+            if brand in sub_tokens or any(
+                re.search(rf"(?<![a-z0-9]){re.escape(official)}(?![a-z0-9])", sub_joined)
+                for official in official_domains
+            ):
                 warning_signs.append(
                     Finding(
                         id=f"subdomain_impersonation_{brand}",
@@ -694,7 +796,7 @@ def analyze_url_patterns(
                     evidence=f"Subdomains ({len(sub_labels)} levels): {subdomain}",
                 )
             )
-        sub_hits = [kw for kw in SENSITIVE_KEYWORDS if kw in subdomain]
+        sub_hits = _find_keyword_hits(subdomain.lower(), SENSITIVE_KEYWORDS)
         if sub_hits and not is_known_official_brand_domain:
             warning_signs.append(
                 Finding(
@@ -708,7 +810,7 @@ def analyze_url_patterns(
                     source="HEURISTIC",
                     category="subdomain",
                     score_impact=14,
-                    evidence=f"Keywords in subdomain '{subdomain}': {', '.join(sorted(set(sub_hits)))}",
+                    evidence=f"Keywords in subdomain '{subdomain}': {', '.join(sub_hits)}",
                 )
             )
 
@@ -802,7 +904,7 @@ def analyze_url_patterns(
         )
 
     lowered_path_query = f"{path}?{query}".lower()
-    path_kw_hits = sorted({kw for kw in SENSITIVE_KEYWORDS if kw in lowered_path_query})
+    path_kw_hits = _find_keyword_hits(lowered_path_query, SENSITIVE_KEYWORDS)
     if path_kw_hits and not is_known_official_brand_domain:
         warning_signs.append(
             Finding(
@@ -874,7 +976,7 @@ def analyze_url_patterns(
     )
 
     domain_info = DomainInfo(
-        submitted_url=raw_url.strip(),
+        submitted_url=strip_url_credentials(raw_url.strip()),
         normalized_url=normalized_url,
         scheme=scheme,
         scheme_inferred=scheme_inferred,

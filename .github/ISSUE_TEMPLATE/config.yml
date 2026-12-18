@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Reporting)
+    url: https://github.com/Divakarkr-05/LOCK-IT/security/advisories/new
+    about: Please read SECURITY.md before reporting security issues. Never open a public issue for vulnerabilities.

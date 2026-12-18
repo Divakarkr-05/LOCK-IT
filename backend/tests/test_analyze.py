@@ -1,10 +1,10 @@
 import io
-import pytest
-from fastapi.testclient import TestClient
-from PIL import Image
 
+import pytest
 from app.main import app
 from app.services.rate_limiter import rate_limiter
+from fastapi.testclient import TestClient
+from PIL import Image
 
 client = TestClient(app)
 
@@ -223,4 +223,93 @@ def test_chat_uses_latest_scan_context_without_inventing():
     assert any("clicked" in q.lower() or "warning" in q.lower() for q in data["suggested_questions"])
 
 
+# --- Batch 2 Regression Tests ---
 
+
+@pytest.mark.parametrize(
+    "benign_url",
+    [
+        "https://startups.com/",
+        "https://groups.io/",
+        "https://backups.org/",
+        "https://purchase.com/",
+        "https://pineapple.com/",
+        "https://upstream.io/",
+        "https://striped.com/",
+    ],
+)
+def test_benign_english_words_do_not_trigger_brand_impersonation(benign_url: str):
+    res = client.post("/api/analyze", json={"url": benign_url})
+    assert res.status_code == 200
+    data = res.json()
+    impersonation_ids = [w["id"] for w in data["warning_signs"] if w["id"].startswith("brand_impersonation_")]
+    assert impersonation_ids == []
+
+
+def test_compound_brand_lure_still_detected():
+    res = client.post("/api/analyze", json={"url": "https://paypa1secure.xyz/login"})
+    assert res.status_code == 200
+    data = res.json()
+    assert data["risk_category"] == "HIGH RISK"
+    assert any(w["id"] == "brand_impersonation_paypal" for w in data["warning_signs"])
+
+
+def test_punycode_and_public_obfuscated_ip_and_boundaries():
+    puny = client.post("/api/analyze", json={"url": "https://xn--pple-43d.com/"})
+    assert puny.status_code == 200
+    assert puny.json()["domain_info"]["is_punycode"] is True
+
+    # Public decimal IPv4 for 93.184.216.34
+    dec_ip = client.post("/api/analyze", json={"url": "http://1572395042/login"})
+    assert dec_ip.status_code == 200
+    assert dec_ip.json()["domain_info"]["is_ip_address"] is True
+    assert dec_ip.json()["risk_category"] == "HIGH RISK"
+
+    # URL length boundary > 2048 rejected
+    too_long = client.post("/api/analyze", json={"url": "https://example.com/" + ("a" * 2040)})
+    assert too_long.status_code == 422
+
+    # Ad text length boundary > 10000 rejected
+    too_long_ad = client.post("/api/analyze-ad", data={"ad_text": "x" * 10001})
+    assert too_long_ad.status_code == 422
+
+
+def test_ad_analyzer_catches_whatsapp_cue_and_multi_url_risk():
+    res = client.post(
+        "/api/analyze-ad",
+        data={
+            "ad_text": (
+                "Hiring immediately! Message HR on WhatsApp or visit https://github.com/pricing "
+                "and verify payout at https://paypa1-secure-verify.xyz/claim"
+            ),
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    ids = [w["id"] for w in data["warning_signs"]]
+    assert "ad_off_platform_contact" in ids
+    assert any("extra_url_2_" in wid for wid in ids)
+    assert data["risk_category"] == "HIGH RISK"
+
+
+def test_ad_image_evidence_describes_temporary_storage_accurately():
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), color=(10, 20, 30)).save(buf, format="PNG")
+    res = client.post(
+        "/api/analyze-ad",
+        data={"ad_text": ""},
+        files={"image": ("ad.png", buf.getvalue(), "image/png")},
+    )
+    assert res.status_code == 200
+    checks = " ".join(res.json()["evidence"]["verified_checks"]).lower()
+    assert "without writing to disk" not in checks
+    assert "temporary storage" in checks
+
+
+def test_ad_mode_marks_inferred_scheme_unverified_consistently():
+    res = client.post(
+        "/api/analyze-ad",
+        data={"claimed_url": "example-unverified-shop.com"},
+    )
+    assert res.status_code == 200
+    assert res.json()["risk_category"] == "UNABLE TO VERIFY"

@@ -11,14 +11,14 @@ SAFE_BROWSING_ENDPOINT = "https://safebrowsing.googleapis.com/v4/threatMatches:f
 async def check_url_reputation(
     normalized_url: str,
     api_key: str,
-    is_private_or_local: bool,
+    is_private_or_local: bool = False,
     timeout_seconds: float = 6.0,
 ) -> ReputationResult:
     """
     Query Google Safe Browsing v4 when API credentials are configured.
 
-    Never sends private/local URLs to external services, and never exposes API keys
-    in returned payloads or error messages.
+    Defense-in-depth: skips private/local URLs if called directly (routes already
+    reject them with HTTP 422), and never exposes API keys in URLs, payloads, or errors.
     """
     if is_private_or_local:
         return ReputationResult(
@@ -62,7 +62,10 @@ async def check_url_reputation(
         async with httpx.AsyncClient(timeout=timeout_seconds) as client:
             response = await client.post(
                 SAFE_BROWSING_ENDPOINT,
-                params={"key": cleaned_key},
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Goog-Api-Key": cleaned_key,
+                },
                 json=payload,
             )
 

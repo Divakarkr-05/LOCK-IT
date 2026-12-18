@@ -14,9 +14,19 @@ _INJECTION_PATTERNS = [
 ]
 
 _SECRET_LEAK_PATTERN = re.compile(
-    r"(AIza[0-9A-Za-z_-]{16,}|sk-[0-9A-Za-z_-]{16,}|Bearer\s+[A-Za-z0-9._-]{12,})",
+    r"(AIza[0-9A-Za-z_-]{16,}|sk-[0-9A-Za-z_-]{16,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|Bearer\s+[A-Za-z0-9._-]{12,}|key=[A-Za-z0-9_-]{10,})",
     re.IGNORECASE,
 )
+
+_MODEL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def validate_model_name(model: str) -> str:
+    """Validate AI model identifier before interpolating into an API endpoint URL."""
+    cleaned = model.strip()
+    if not _MODEL_NAME_PATTERN.fullmatch(cleaned):
+        raise ValueError("Invalid Gemini model identifier.")
+    return cleaned
 
 
 def detect_prompt_injection(text: str) -> list[str]:

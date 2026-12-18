@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+
 import httpx
 
 from app.schemas.analysis import (
@@ -10,7 +11,7 @@ from app.schemas.analysis import (
     ReputationResult,
     RiskCategory,
 )
-from app.services.prompt_guard import redact_secrets
+from app.services.prompt_guard import redact_secrets, validate_model_name
 from app.services.security_monitor import log_security_event, security_metrics
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -86,7 +87,7 @@ def _build_fallback_ai_result(
         ]
 
     return AiAnalysisResult(
-        enabled=False if status == "unavailable" else True,
+        enabled=status != "unavailable",
         model=model if status != "unavailable" else None,
         status="unavailable" if status == "unavailable" else "error",
         plain_language_summary=summary,
@@ -208,9 +209,9 @@ async def generate_ai_assessment(
         },
     }
 
-    endpoint = f"{GEMINI_API_BASE}/{model}:generateContent"
-
     try:
+        safe_model = validate_model_name(model)
+        endpoint = f"{GEMINI_API_BASE}/{safe_model}:generateContent"
         async with httpx.AsyncClient(timeout=timeout_seconds) as client:
             response = await client.post(
                 endpoint,

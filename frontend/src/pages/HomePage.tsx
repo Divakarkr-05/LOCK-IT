@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Briefcase, HeartHandshake, Lock, ShieldCheck } from 'lucide-react';
 import { Header } from '../components/Header';
 import { ResultDashboard } from '../components/ResultDashboard';
@@ -83,19 +83,29 @@ export function HomePage({ onScanComplete }: HomePageProps) {
   const [adSamples, setAdSamples] = useState<SampleAdItem[]>(DEFAULT_AD_SAMPLES);
   const [health, setHealth] = useState<HealthResponse | null>(null);
 
+  const activeRequestRef = useRef<AbortController | null>(null);
+  const resultsRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
     void fetchSamples().then((loaded) => {
       if (loaded.samples.length > 0) setSamples(loaded.samples);
       if (loaded.ad_samples.length > 0) setAdSamples(loaded.ad_samples);
     });
     void fetchHealth().then((status) => setHealth(status));
+    return () => {
+      activeRequestRef.current?.abort();
+    };
   }, []);
 
   const handleModeChange = (nextMode: AnalysisMode) => {
     if (nextMode !== mode) {
+      activeRequestRef.current?.abort();
+      activeRequestRef.current = null;
+      setLoading(false);
       setMode(nextMode);
       setError(null);
       setResult(null);
+      onScanComplete?.(null);
     }
   };
 
@@ -106,21 +116,33 @@ export function HomePage({ onScanComplete }: HomePageProps) {
       return;
     }
 
+    activeRequestRef.current?.abort();
+    const controller = new AbortController();
+    activeRequestRef.current = controller;
+
     setLoading(true);
     setError(null);
 
     try {
-      const response = await analyzeUrl(target);
+      const response = await analyzeUrl(target, controller.signal);
+      if (controller.signal.aborted) return;
       setResult(response);
       onScanComplete?.(response);
+      window.setTimeout(() => {
+        resultsRef.current?.focus({ preventScroll: false });
+      }, 0);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       if (err instanceof ApiError) {
         setError(err.message);
       } else {
         setError('Could not connect to the LOCK-IT checking service. Make sure the backend server is running.');
       }
     } finally {
-      setLoading(false);
+      if (activeRequestRef.current === controller) {
+        activeRequestRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -134,25 +156,40 @@ export function HomePage({ onScanComplete }: HomePageProps) {
       return;
     }
 
+    activeRequestRef.current?.abort();
+    const controller = new AbortController();
+    activeRequestRef.current = controller;
+
     setLoading(true);
     setError(null);
 
     try {
-      const response = await analyzeAdvertisement({
-        adText: targetText,
-        claimedUrl: targetUrl,
-        imageFile: targetImage,
-      });
+      const response = await analyzeAdvertisement(
+        {
+          adText: targetText,
+          claimedUrl: targetUrl,
+          imageFile: targetImage,
+        },
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
       setResult(response);
       onScanComplete?.(response);
+      window.setTimeout(() => {
+        resultsRef.current?.focus({ preventScroll: false });
+      }, 0);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       if (err instanceof ApiError) {
         setError(err.message);
       } else {
         setError('Could not connect to the LOCK-IT checking service. Make sure the backend server is running.');
       }
     } finally {
-      setLoading(false);
+      if (activeRequestRef.current === controller) {
+        activeRequestRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -207,7 +244,11 @@ export function HomePage({ onScanComplete }: HomePageProps) {
           </div>
         )}
 
-        {!loading && result && <ResultDashboard result={result} />}
+        {!loading && result && (
+          <div ref={resultsRef} tabIndex={-1} className="outline-none">
+            <ResultDashboard result={result} />
+          </div>
+        )}
 
         {!loading && !result && (
           <section

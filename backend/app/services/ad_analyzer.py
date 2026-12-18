@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import re
@@ -16,13 +17,17 @@ from app.schemas.analysis import (
     AiAnalysisResult,
     Finding,
     ReputationResult,
-    RiskCategory,
     Severity,
 )
 from app.services.ai_analyzer import AI_DISCLAIMER, GEMINI_API_BASE
-from app.services.prompt_guard import detect_prompt_injection, redact_secrets, wrap_untrusted_text
+from app.services.prompt_guard import (
+    detect_prompt_injection,
+    redact_secrets,
+    validate_model_name,
+    wrap_untrusted_text,
+)
 from app.services.security_monitor import log_security_event, security_metrics
-from app.services.url_analyzer import PROTECTED_BRANDS, UrlAnalysisResult
+from app.services.url_analyzer import PROTECTED_BRANDS, UrlAnalysisResult, strip_url_credentials
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB
 MAX_IMAGE_DIMENSION = 10000
@@ -98,6 +103,17 @@ def _verify_image_file_on_disk(file_path: str, expected_mime: str) -> None:
         ) from exc
 
 
+def _normalize_mime_header(declared_mime: str) -> str:
+    base = declared_mime.split(";", 1)[0].strip().lower()
+    return "image/jpeg" if base == "image/jpg" else base
+
+
+def _sanitize_upload_filename(raw_name: str | None) -> str:
+    leaf = re.split(r"[/\\]", raw_name or "uploaded-image")[-1]
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", leaf).strip()
+    return (cleaned or "uploaded-image")[:120]
+
+
 def validate_uploaded_image(data: bytes, filename: str | None, declared_mime: str | None) -> str:
     """Validate image size, magic bytes, and structural integrity via a temporary file."""
     if not data:
@@ -116,7 +132,7 @@ def validate_uploaded_image(data: bytes, filename: str | None, declared_mime: st
             "Unsupported or invalid image file. Please upload a PNG, JPG, or WEBP screenshot."
         )
     if declared_mime:
-        normalized_declared = "image/jpeg" if declared_mime.lower() == "image/jpg" else declared_mime.lower()
+        normalized_declared = _normalize_mime_header(declared_mime)
         if normalized_declared not in ALLOWED_IMAGE_MIME_TYPES:
             security_metrics.increment("upload_rejected")
             raise AdValidationError(f"Unsupported image content type '{declared_mime}'. Only PNG, JPG, and WEBP are allowed.")
@@ -133,10 +149,8 @@ def validate_uploaded_image(data: bytes, filename: str | None, declared_mime: st
         raise
     finally:
         if tmp_path and os.path.exists(tmp_path):
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
-            except OSError:
-                pass
 
     return detected_mime
 
@@ -180,9 +194,7 @@ async def process_uploaded_image(upload: UploadFile, max_bytes: int = MAX_IMAGE_
             )
 
         if upload.content_type:
-            normalized_declared = (
-                "image/jpeg" if upload.content_type.lower() == "image/jpg" else upload.content_type.lower()
-            )
+            normalized_declared = _normalize_mime_header(upload.content_type)
             if normalized_declared not in ALLOWED_IMAGE_MIME_TYPES:
                 security_metrics.increment("upload_rejected")
                 raise AdValidationError(
@@ -190,24 +202,23 @@ async def process_uploaded_image(upload: UploadFile, max_bytes: int = MAX_IMAGE_
                 )
 
         _verify_image_file_on_disk(tmp_path, detected_mime)
-        safe_name = os.path.basename(upload.filename or "uploaded-image")[:120]
+        safe_name = _sanitize_upload_filename(upload.filename)
         return raw_bytes, detected_mime, safe_name
     except AdValidationError:
         raise
     finally:
+        await upload.close()
         if tmp_path and os.path.exists(tmp_path):
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
-            except OSError:
-                pass
 
 
 def extract_urls_from_text(text: str) -> list[str]:
-    """Extract unique candidate URLs from advertisement copy."""
+    """Extract unique candidate URLs from advertisement copy (with any URL credentials stripped)."""
     found: list[str] = []
     seen: set[str] = set()
     for match in _URL_PATTERN.findall(text):
-        cleaned = match.rstrip(".,;:!?)]}'\"")
+        cleaned = strip_url_credentials(match.rstrip(".,;:!?)]}'\""))
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
             found.append(cleaned)
@@ -418,7 +429,18 @@ def analyze_ad_claims_offline(
 
     # 7. Off-platform / anonymous contact channels
     off_platform_hits = [
-        kw for kw in ("whatsapp only", "dm to claim", "telegram", "t.me/", "wa.me/") if kw in lowered
+        kw
+        for kw in (
+            "whatsapp only",
+            "on whatsapp",
+            "whatsapp hr",
+            "hr whatsapp",
+            "dm to claim",
+            "telegram",
+            "t.me/",
+            "wa.me/",
+        )
+        if kw in lowered
     ]
     if off_platform_hits:
         detected_tactics.append("Pushes conversation off-platform")
@@ -438,7 +460,7 @@ def analyze_ad_claims_offline(
             )
         )
 
-    # 7. Free webmail address in corporate/brand ad
+    # 8. Free webmail address in corporate/brand ad
     free_emails = _FREE_EMAIL_PATTERN.findall(cleaned_text)
     if free_emails and claimed_brands:
         detected_tactics.append("Corporate brand paired with free webmail address")
@@ -641,8 +663,9 @@ async def analyze_advertisement_with_ai(
         },
     }
 
-    endpoint = f"{GEMINI_API_BASE}/{model}:generateContent"
     try:
+        safe_model = validate_model_name(model)
+        endpoint = f"{GEMINI_API_BASE}/{safe_model}:generateContent"
         async with httpx.AsyncClient(timeout=timeout_seconds) as client:
             response = await client.post(
                 endpoint,
@@ -702,6 +725,26 @@ async def analyze_advertisement_with_ai(
         ai_brands = [redact_secrets(str(b).strip()) for b in parsed.get("claimed_brands", []) if str(b).strip()][:6]
         extracted_raw = str(parsed.get("extracted_text", "")).strip()
         extracted_image_text = redact_secrets(extracted_raw) if extracted_raw and extracted_raw.lower() != "null" else None
+
+        if extracted_image_text and detect_prompt_injection(extracted_image_text):
+            security_metrics.increment("prompt_injections_flagged")
+            log_security_event("ad_image_prompt_injection_detected", "source=ocr")
+            ai_tactics.append("Embedded AI instruction-override text in image")
+            ai_warnings.append(
+                Finding(
+                    id="ad_image_prompt_injection_attempt",
+                    title="Screenshot contains suspicious instruction-override text",
+                    description=(
+                        "Text visible inside the uploaded advertisement screenshot includes phrasing designed to "
+                        "manipulate automated analysis tools. LOCK-IT treated this text strictly as untrusted content."
+                    ),
+                    severity="high",
+                    source="VERIFIED",
+                    category="ad_claim",
+                    score_impact=25,
+                    evidence="Instruction-override pattern detected in extracted image text",
+                )
+            )
 
         ai_result = AiAnalysisResult(
             enabled=True,

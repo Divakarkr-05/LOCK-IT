@@ -77,10 +77,7 @@ def is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bo
     ):
         return True
 
-    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in CGNAT_NETWORK:
-        return True
-
-    return False
+    return isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in CGNAT_NETWORK
 
 
 def is_forbidden_hostname(host: str) -> bool:

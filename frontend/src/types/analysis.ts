@@ -117,6 +117,17 @@ export interface SampleAdItem {
   description: string;
 }
 
+export interface UsageMetrics {
+  url_scans: number;
+  ad_scans: number;
+  chat_requests: number;
+  rate_limited_requests: number;
+  ssrf_blocked: number;
+  upload_rejected: number;
+  prompt_injections_flagged: number;
+  external_api_errors: number;
+}
+
 export interface HealthResponse {
   status: string;
   service: string;
@@ -124,6 +135,7 @@ export interface HealthResponse {
     gemini_ai_configured: boolean;
     safe_browsing_configured: boolean;
   };
+  usage?: UsageMetrics;
 }
 
 export interface ChatMessage {

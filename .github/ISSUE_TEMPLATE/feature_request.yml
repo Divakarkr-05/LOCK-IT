@@ -1,0 +1,23 @@
+name: Feature Request
+description: Suggest an improvement to detection heuristics, UX, accessibility, or docs.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or user need
+      description: Describe what users struggle with or what gap this addresses.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Keep in mind LOCK-IT never fetches arbitrary user-submitted URLs and never claims 100% safety.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
