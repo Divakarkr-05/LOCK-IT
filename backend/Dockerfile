@@ -8,8 +8,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
-    && addgroup --system --gid 10001 lockit \
-    && adduser --system --uid 10001 --gid 10001 --no-create-home lockit
+    && groupadd --system --gid 10001 lockit \
+    && useradd --system --uid 10001 --gid lockit --no-create-home --shell /usr/sbin/nologin lockit
 
 COPY --chown=lockit:lockit app ./app
 
