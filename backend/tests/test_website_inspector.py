@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from app.services.website_inspector import (
@@ -34,14 +36,12 @@ def test_static_parser_extracts_title_text_forms_and_links():
     assert all("ignore_this_secret" not in item for item in parser.text_parts)
 
 
-@pytest.mark.asyncio
-async def test_private_destination_is_blocked_before_fetch():
+def test_private_destination_is_blocked_before_fetch():
     with pytest.raises(WebsiteInspectionError, match="Blocked unsafe destination"):
-        await inspect_website("http://127.0.0.1/admin")
+        asyncio.run(inspect_website("http://127.0.0.1/admin"))
 
 
-@pytest.mark.asyncio
-async def test_non_resolving_destination_returns_controlled_error(monkeypatch):
+def test_non_resolving_destination_returns_controlled_error(monkeypatch):
     import app.services.website_inspector as inspector
 
     monkeypatch.setattr(
@@ -50,4 +50,4 @@ async def test_non_resolving_destination_returns_controlled_error(monkeypatch):
         lambda *args, **kwargs: ("example.invalid", []),
     )
     with pytest.raises(WebsiteInspectionError, match="did not resolve"):
-        await inspect_website("https://example.invalid/")
+        asyncio.run(inspect_website("https://example.invalid/"))
