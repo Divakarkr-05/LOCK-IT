@@ -4,6 +4,8 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from app.main import app
+from app.schemas.analysis import ReputationResult
+from app.routes import analyze as analyze_routes
 from app.services.rate_limiter import rate_limiter
 
 client = TestClient(app)
@@ -59,6 +61,24 @@ def test_unverified_unknown_xyz_domain_is_not_labelled_legitimate():
     assert data["risk_category"] == "UNABLE TO VERIFY"
     assert data["risk_score"] >= 35
     assert any("high-abuse top-level domain" in w["title"].lower() for w in data["warning_signs"])
+
+
+def test_high_abuse_tld_with_clean_reputation_is_not_likely_legitimate(monkeypatch):
+    async def clean_reputation(**kwargs):
+        return ReputationResult(
+            status="checked_clean",
+            verified=True,
+            threat_types=[],
+            summary="No known threat match.",
+        )
+
+    monkeypatch.setattr(analyze_routes, "check_url_reputation", clean_reputation)
+    response = client.post("/api/analyze", json={"url": "https://juyd.kzakn.xyz/claim"})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["reputation"]["status"] == "checked_clean"
+    assert data["risk_category"] == "UNABLE TO VERIFY"
+    assert data["risk_score"] >= 35
 
 
 def test_government_cash_benefit_message_with_unrelated_domain_is_high_risk():
