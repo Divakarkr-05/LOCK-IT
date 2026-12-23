@@ -141,16 +141,10 @@ def compute_score_and_category(
     elif final_score >= 30:
         category = "SUSPICIOUS"
         badge = "medium"
-    elif reputation.status == "error" and not url_result.is_known_official_brand_domain:
+    elif not reputation.verified and not url_result.is_known_official_brand_domain:
+        # Missing reputation evidence is not a clean bill of health. Keep known
+        # official domains usable, but label unfamiliar destinations unverifiable.
         final_score = max(final_score, 35)
-        category = "UNABLE TO VERIFY"
-        badge = "unknown"
-    elif (
-        not reputation.verified
-        and info.scheme_inferred
-        and not url_result.is_known_official_brand_domain
-    ):
-        final_score = max(final_score, 30)
         category = "UNABLE TO VERIFY"
         badge = "unknown"
     else:
