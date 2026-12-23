@@ -18,6 +18,7 @@ from app.services.ad_analyzer import (
 )
 from app.services.ai_analyzer import generate_ai_assessment
 from app.services.chat_assistant import generate_assistant_reply
+from app.services.gov_benefit_detector import detect_government_benefit_impersonation
 from app.services.rate_limiter import enforce_endpoint_limits, rate_limiter
 from app.services.reputation_checker import check_url_reputation
 from app.services.risk_scorer import (
@@ -88,6 +89,12 @@ SAMPLE_ADS = [
         "ad_text": "URGENT! Double your crypto with guaranteed profit and 10x return! Act now, offer ends today. DM to claim at https://binance-airdrop-claim.xyz/wallet",
         "claimed_url": "https://binance-airdrop-claim.xyz/wallet",
         "description": "Guaranteed profit promise + pressure to act fast",
+    },
+    {
+        "label": "Fake government cash-benefit message",
+        "ad_text": "PM Narendra Modi approved a cash benefit of ₹2,500 for all Indian citizens. Click the link below and instantly receive the cash benefit provided by the Government of India. Claim now at https://juyd.kzakn.xyz/claim",
+        "claimed_url": "https://juyd.kzakn.xyz/claim",
+        "description": "Mass cash-benefit promise attributed to government with an unrelated .xyz destination",
     },
     {
         "label": "Real newsletter offer",
@@ -294,6 +301,15 @@ async def analyze_advertisement(
         for brand in ai_brands:
             if brand not in ad_result.ad_info.claimed_brands:
                 ad_result.ad_info.claimed_brands.append(brand)
+
+        # Combine typed copy with OCR text from the ad image, then evaluate the
+        # government-benefit claim against the already-parsed destination host.
+        government_claim_text = "\n".join(
+            part for part in (cleaned_text, extracted_image_text or "") if part
+        )
+        ad_result.warning_signs.extend(
+            detect_government_benefit_impersonation(government_claim_text, url_result)
+        )
 
         risk_score, risk_category, risk_level_badge, warning_signs, score_components = (
             compute_ad_score_and_category(

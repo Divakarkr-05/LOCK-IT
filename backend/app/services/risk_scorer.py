@@ -134,6 +134,15 @@ def compute_score_and_category(
     elif final_score >= 60:
         category = "HIGH RISK"
         badge = "high"
+    elif (
+        not url_result.is_known_official_brand_domain
+        and any(finding.id == "suspicious_tld" for finding in warning_signs)
+    ):
+        # A clean threat-list lookup only means no known match was found; it
+        # does not establish that an unfamiliar high-abuse-TLD domain is genuine.
+        final_score = max(final_score, 35)
+        category = "UNABLE TO VERIFY"
+        badge = "unknown"
     elif info.is_url_shortener:
         final_score = max(final_score, 45)
         category = "UNABLE TO VERIFY"
@@ -141,16 +150,10 @@ def compute_score_and_category(
     elif final_score >= 30:
         category = "SUSPICIOUS"
         badge = "medium"
-    elif reputation.status == "error" and not url_result.is_known_official_brand_domain:
+    elif not reputation.verified and not url_result.is_known_official_brand_domain:
+        # Missing reputation evidence is not a clean bill of health. Keep known
+        # official domains usable, but label unfamiliar destinations unverifiable.
         final_score = max(final_score, 35)
-        category = "UNABLE TO VERIFY"
-        badge = "unknown"
-    elif (
-        not reputation.verified
-        and info.scheme_inferred
-        and not url_result.is_known_official_brand_domain
-    ):
-        final_score = max(final_score, 30)
         category = "UNABLE TO VERIFY"
         badge = "unknown"
     else:
@@ -183,6 +186,14 @@ def compute_ad_score_and_category(
     elif final_score >= 60:
         category = "HIGH RISK"
         badge = "high"
+    elif (
+        url_result
+        and not url_result.is_known_official_brand_domain
+        and any(finding.id == "suspicious_tld" for finding in url_result.warning_signs)
+    ):
+        final_score = max(final_score, 35)
+        category = "UNABLE TO VERIFY"
+        badge = "unknown"
     elif url_result and url_result.domain_info.is_url_shortener:
         final_score = max(final_score, 45)
         category = "UNABLE TO VERIFY"
@@ -190,6 +201,24 @@ def compute_ad_score_and_category(
     elif final_score >= 30:
         category = "SUSPICIOUS"
         badge = "medium"
+    elif (
+        url_result
+        and not url_result.is_known_official_brand_domain
+        and any(finding.id == "suspicious_tld" for finding in url_result.warning_signs)
+    ):
+        # Unfamiliar high-abuse TLDs remain unverified even when the external
+        # threat list has no known match.
+        final_score = max(final_score, 35)
+        category = "UNABLE TO VERIFY"
+        badge = "unknown"
+    elif (
+        url_result
+        and not reputation.verified
+        and not url_result.is_known_official_brand_domain
+    ):
+        final_score = max(final_score, 35)
+        category = "UNABLE TO VERIFY"
+        badge = "unknown"
     elif ad_result.ad_info.has_image and not ad_result.ad_info.image_analyzed_by_ai:
         final_score = max(final_score, 35)
         category = "UNABLE TO VERIFY"
