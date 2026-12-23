@@ -111,6 +111,7 @@ async def generate_ai_assessment(
     security_observations: list[Finding],
     reputation: ReputationResult,
     timeout_seconds: float = 8.0,
+    website_inspection: dict | None = None,
 ) -> AiAnalysisResult:
     """
     Use Google Gemini to produce an explainable, non-technical assessment based strictly
@@ -129,6 +130,7 @@ async def generate_ai_assessment(
 
     context_payload = {
         "risk_score": risk_score,
+        "website_inspection": website_inspection or {"status": "unavailable", "message": "Live page inspection was not performed."},
         "risk_category": risk_category,
         "domain_info": {
             "normalized_url": domain_info.normalized_url,
