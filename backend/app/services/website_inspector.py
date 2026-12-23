@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import re
+import socket
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
@@ -37,7 +38,7 @@ class _PinnedResolver(aiohttp.abc.AbstractResolver):
                 "hostname": host,
                 "host": address,
                 "port": port,
-                "family": aiohttp.socket.AF_INET6 if ip.version == 6 else aiohttp.socket.AF_INET,
+                "family": socket.AF_INET6 if ip.version == 6 else socket.AF_INET,
                 "proto": 0,
                 "flags": 0,
             })
