@@ -68,7 +68,7 @@ class ReputationResult(BaseModel):
     """Result from external threat-intelligence lookup (Google Safe Browsing)."""
 
     provider: str = "Google Safe Browsing v4"
-    status: Literal["checked_clean", "threat_detected", "unavailable", "error"]
+    status: Literal["completed", "unavailable", "blocked", "error"]
     verified: bool
     threat_types: list[str] = Field(default_factory=list)
     summary: str
@@ -119,6 +119,23 @@ class AdInfo(BaseModel):
     claim_analysis_note: str
 
 
+class WebsiteInspection(BaseModel):
+    status: Literal[\"completed\", \"unavailable\", \"blocked\", \"error\"]
+    requested_url: str | None = None
+    final_url: str | None = None
+    redirect_chain: list[str] = Field(default_factory=list)
+    http_status: int | None = None
+    content_type: str | None = None
+    title: str | None = None
+    meta_description: str | None = None
+    page_text_excerpt: str | None = None
+    forms: list[dict] = Field(default_factory=list)
+    links: list[str] = Field(default_factory=list)
+    inspection_method: str | None = None
+    limitations: list[str] = Field(default_factory=list)
+    message: str | None = None
+
+
 class AnalyzeResponse(BaseModel):
     """Complete risk assessment payload returned to the dashboard."""
 
@@ -130,6 +147,7 @@ class AnalyzeResponse(BaseModel):
     summary: str
     safety_disclaimer: str
     domain_info: DomainInfo | None = None
+    website_inspection: WebsiteInspection | None = None
     ad_info: AdInfo | None = None
     warning_signs: list[Finding] = Field(default_factory=list)
     security_observations: list[Finding] = Field(default_factory=list)

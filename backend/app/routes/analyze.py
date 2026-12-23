@@ -9,6 +9,7 @@ from app.schemas.analysis import (
     ChatRequest,
     ChatResponse,
     ReputationResult,
+    WebsiteInspection,
 )
 from app.services.ad_analyzer import (
     AdValidationError,
@@ -28,6 +29,7 @@ from app.services.risk_scorer import (
     compute_score_and_category,
 )
 from app.services.security_monitor import security_metrics
+from app.services.website_inspector import WebsiteInspectionError, inspect_website
 from app.services.url_analyzer import UrlAnalysisResult, UrlValidationError, analyze_url_patterns
 
 router = APIRouter(prefix="/api", tags=["URL & Advertisement Analysis"])
@@ -158,6 +160,31 @@ async def analyze_url(
             timeout_seconds=settings.api_timeout_seconds,
         )
 
+        website_inspection: WebsiteInspection
+        inspection_evidence: dict
+        if settings.enable_live_website_inspection:
+            try:
+                inspection_evidence = await inspect_website(
+                    url_result.domain_info.normalized_url,
+                    timeout_seconds=settings.website_inspection_timeout_seconds,
+                )
+                website_inspection = WebsiteInspection(**inspection_evidence)
+            except WebsiteInspectionError as exc:
+                inspection_evidence = {"status": "error", "message": str(exc)}
+                website_inspection = WebsiteInspection(
+                    status="blocked" if "blocked" in str(exc).lower() else "error",
+                    requested_url=url_result.domain_info.normalized_url,
+                    message=str(exc),
+                    limitations=["The page content was not fetched; no conclusion about page legitimacy can be drawn."],
+                )
+        else:
+            inspection_evidence = {"status": "unavailable", "message": "Live website inspection is disabled by configuration."}
+            website_inspection = WebsiteInspection(
+                status="unavailable",
+                requested_url=url_result.domain_info.normalized_url,
+                message="Live website inspection is disabled by configuration.",
+            )
+
         risk_score, risk_category, risk_level_badge, warning_signs, score_components = (
             compute_score_and_category(url_result=url_result, reputation=reputation)
         )
@@ -172,9 +199,10 @@ async def analyze_url(
             security_observations=url_result.security_observations,
             reputation=reputation,
             timeout_seconds=settings.api_timeout_seconds,
+            website_inspection=inspection_evidence,
         )
 
-        return build_analysis_response(
+        response = build_analysis_response(
             url_result=url_result,
             reputation=reputation,
             ai_analysis=ai_analysis,
@@ -184,6 +212,8 @@ async def analyze_url(
             warning_signs=warning_signs,
             score_components=score_components,
         )
+        response.website_inspection = website_inspection
+        return response
 
 
 @router.post("/analyze-ad", response_model=AnalyzeResponse)
