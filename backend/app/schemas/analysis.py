@@ -68,7 +68,7 @@ class ReputationResult(BaseModel):
     """Result from external threat-intelligence lookup (Google Safe Browsing)."""
 
     provider: str = "Google Safe Browsing v4"
-    status: Literal["checked_clean", "threat_detected", "unavailable", "error"]
+    status: Literal["completed", "unavailable", "blocked", "error"]
     verified: bool
     threat_types: list[str] = Field(default_factory=list)
     summary: str
