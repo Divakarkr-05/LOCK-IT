@@ -134,6 +134,15 @@ def compute_score_and_category(
     elif final_score >= 60:
         category = "HIGH RISK"
         badge = "high"
+    elif (
+        not url_result.is_known_official_brand_domain
+        and any(finding.id == "suspicious_tld" for finding in warning_signs)
+    ):
+        # A clean threat-list lookup only means no known match was found; it
+        # does not establish that an unfamiliar high-abuse-TLD domain is genuine.
+        final_score = max(final_score, 35)
+        category = "UNABLE TO VERIFY"
+        badge = "unknown"
     elif info.is_url_shortener:
         final_score = max(final_score, 45)
         category = "UNABLE TO VERIFY"
@@ -177,6 +186,14 @@ def compute_ad_score_and_category(
     elif final_score >= 60:
         category = "HIGH RISK"
         badge = "high"
+    elif (
+        url_result
+        and not url_result.is_known_official_brand_domain
+        and any(finding.id == "suspicious_tld" for finding in url_result.warning_signs)
+    ):
+        final_score = max(final_score, 35)
+        category = "UNABLE TO VERIFY"
+        badge = "unknown"
     elif url_result and url_result.domain_info.is_url_shortener:
         final_score = max(final_score, 45)
         category = "UNABLE TO VERIFY"
