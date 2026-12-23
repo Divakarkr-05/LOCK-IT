@@ -91,6 +91,12 @@ SAMPLE_ADS = [
         "description": "Guaranteed profit promise + pressure to act fast",
     },
     {
+        "label": "Fake government cash-benefit message",
+        "ad_text": "PM Narendra Modi approved a cash benefit of ₹2,500 for all Indian citizens. Click the link below and instantly receive the cash benefit provided by the Government of India. Claim now at https://juyd.kzakn.xyz/claim",
+        "claimed_url": "https://juyd.kzakn.xyz/claim",
+        "description": "Mass cash-benefit promise attributed to government with an unrelated .xyz destination",
+    },
+    {
         "label": "Real newsletter offer",
         "ad_text": "Save 20% on GitHub Team annual plans this week. Review official pricing and features at https://github.com/pricing",
         "claimed_url": "https://github.com/pricing",
