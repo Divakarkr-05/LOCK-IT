@@ -52,6 +52,54 @@ def test_official_domain_likely_legitimate_and_never_zero():
     assert data["domain_info"]["registrable_domain"] == "github.com"
 
 
+def test_unverified_unknown_xyz_domain_is_not_labelled_legitimate():
+    response = client.post("/api/analyze", json={"url": "https://juyd.kzakn.xyz/claim"})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["risk_category"] == "UNABLE TO VERIFY"
+    assert data["risk_score"] >= 35
+    assert any("high-abuse top-level domain" in w["title"].lower() for w in data["warning_signs"])
+
+
+def test_government_cash_benefit_message_with_unrelated_domain_is_high_risk():
+    response = client.post(
+        "/api/analyze-ad",
+        data={
+            "ad_text": (
+                "PM Narendra Modi approved a cash benefit of ₹2,500 for all Indian citizens. "
+                "Click the link below and instantly receive the cash benefit provided by the Government of India. "
+                "Claim now at https://juyd.kzakn.xyz/claim"
+            ),
+        },
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["risk_category"] == "HIGH RISK"
+    assert data["risk_score"] >= 60
+    assert any(
+        "government cash-benefit impersonation" in w["title"].lower()
+        for w in data["warning_signs"]
+    )
+
+
+def test_government_benefit_message_on_recognized_gov_domain_not_flagged_as_impersonation():
+    response = client.post(
+        "/api/analyze-ad",
+        data={
+            "ad_text": (
+                "Government of India information about a cash benefit for all citizens. "
+                "Check the official information at https://india.gov.in/"
+            ),
+        },
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert not any(
+        "government cash-benefit impersonation" in w["title"].lower()
+        for w in data["warning_signs"]
+    )
+
+
 def test_typosquatting_and_high_risk():
     response = client.post(
         "/api/analyze",
