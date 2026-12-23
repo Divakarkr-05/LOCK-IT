@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     google_safe_browsing_api_key: str = ""
 
     api_timeout_seconds: float = 8.0
+    enable_live_website_inspection: bool = True
+    website_inspection_timeout_seconds: float = 8.0
     max_url_length: int = 2048
     max_image_bytes: int = 5 * 1024 * 1024
 
