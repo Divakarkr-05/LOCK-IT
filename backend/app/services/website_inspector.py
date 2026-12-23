@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import re
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlsplit
+
+import aiohttp
+
+from app.services.ssrf_guard import SsrfProtectionError, assert_safe_url_target
+
+
+MAX_HTML_BYTES = 512_000
+MAX_REDIRECTS = 4
+ALLOWED_CONTENT_TYPES = {"text/html", "application/xhtml+xml"}
+
+
+class WebsiteInspectionError(ValueError):
+    """Raised when a website cannot be safely or meaningfully inspected."""
+
+
+class _PinnedResolver(aiohttp.abc.AbstractResolver):
+    """Resolve only to IPs that passed LOCK-IT's public-address validation."""
+
+    def __init__(self, hostname: str, addresses: list[str]):
+        self.hostname = hostname.lower().rstrip(".")
+        self.addresses = addresses
+
+    async def resolve(self, host: str, port: int = 0, family: int = 0):
+        if host.lower().rstrip(".") != self.hostname or not self.addresses:
+            raise OSError("Host was not present in the validated DNS pin set.")
+        records = []
+        for address in self.addresses:
+            ip = ipaddress.ip_address(address)
+            records.append({
+                "hostname": host,
+                "host": address,
+                "port": port,
+                "family": aiohttp.socket.AF_INET6 if ip.version == 6 else aiohttp.socket.AF_INET,
+                "proto": 0,
+                "flags": 0,
+            })
+        return records
+
+    async def close(self) -> None:
+        return None
+
+
+class _PageEvidenceParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title = ""
+        self.description = ""
+        self.text_parts: list[str] = []
+        self.forms: list[dict] = []
+        self.links: list[str] = []
+        self._in_title = False
+        self._skip_depth = 0
+        self._current_form: dict | None = None
+
+    def handle_starttag(self, tag: str, attrs):
+        values = {key.lower(): value or "" for key, value in attrs}
+        tag = tag.lower()
+        if tag in {"script", "style", "noscript", "svg"}:
+            self._skip_depth += 1
+        if tag == "title":
+            self._in_title = True
+        if tag == "meta" and values.get("name", "").lower() in {"description", "og:description"}:
+            self.description = values.get("content", "")[:500]
+        if tag == "form":
+            self._current_form = {
+                "action": values.get("action", ""),
+                "method": values.get("method", "get").lower(),
+                "fields": [],
+            }
+        if tag == "input" and self._current_form is not None:
+            self._current_form["fields"].append({
+                "type": values.get("type", "text").lower(),
+                "name": values.get("name", "")[:80],
+            })
+        if tag == "a" and values.get("href"):
+            self.links.append(values["href"][:500])
+
+    def handle_endtag(self, tag: str):
+        tag = tag.lower()
+        if tag == "title":
+            self._in_title = False
+        if tag in {"script", "style", "noscript", "svg"} and self._skip_depth:
+            self._skip_depth -= 1
+        if tag == "form" and self._current_form is not None:
+            self.forms.append(self._current_form)
+            self._current_form = None
+
+    def handle_data(self, data: str):
+        value = " ".join(data.split())
+        if not value or self._skip_depth:
+            return
+        if self._in_title:
+            self.title = (self.title + " " + value).strip()[:300]
+        else:
+            self.text_parts.append(value)
+
+
+def _safe_evidence_text(value: str, limit: int = 12000) -> str:
+    # Page text is untrusted prompt input; remove control characters and bound it.
+    cleaned = re.sub(r"[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f]", " ", value)
+    return " ".join(cleaned.split())[:limit]
+
+
+async def inspect_website(url: str, timeout_seconds: float = 8.0) -> dict:
+    """
+    Fetch a small HTML snapshot without executing JavaScript, submitting forms,
+    downloading assets, or following unvalidated redirects. DNS answers are pinned
+    to the public IPs validated before each connection to reduce rebinding risk.
+    """
+    current_url = url
+    redirects: list[str] = []
+    timeout = aiohttp.ClientTimeout(total=max(2.0, min(timeout_seconds, 12.0)), connect=4.0)
+    headers = {
+        "User-Agent": "LOCK-IT-SecurityInspector/1.0 (+https://github.com/Divakarkr-05/LOCK-IT)",
+        "Accept": "text/html,application/xhtml+xml;q=0.9",
+        "Accept-Encoding": "identity",
+    }
+
+    for hop in range(MAX_REDIRECTS + 1):
+        try:
+            host, pinned_ips = assert_safe_url_target(current_url, check_dns=True)
+        except SsrfProtectionError as exc:
+            raise WebsiteInspectionError(f"Blocked unsafe destination: {exc}") from exc
+        if not pinned_ips:
+            raise WebsiteInspectionError("The domain did not resolve to a public IP address.")
+
+        resolver = _PinnedResolver(host, pinned_ips)
+        connector = aiohttp.TCPConnector(resolver=resolver, use_dns_cache=False, limit=1)
+        try:
+            async with aiohttp.ClientSession(
+                connector=connector,
+                timeout=timeout,
+                headers=headers,
+                trust_env=False,
+                auto_decompress=False,
+            ) as session:
+                async with session.get(
+                    current_url,
+                    allow_redirects=False,
+                    max_line_size=8190,
+                    max_field_size=8190,
+                ) as response:
+                    if response.status in {301, 302, 303, 307, 308}:
+                        location = response.headers.get("Location")
+                        if not location:
+                            raise WebsiteInspectionError("The website returned a redirect without a destination.")
+                        if hop >= MAX_REDIRECTS:
+                            raise WebsiteInspectionError("The website exceeded the redirect limit.")
+                        current_url = urljoin(current_url, location)
+                        redirects.append(current_url[:2048])
+                        continue
+
+                    if response.status >= 400:
+                        raise WebsiteInspectionError(f"The website returned HTTP {response.status}.")
+                    content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                    if content_type not in ALLOWED_CONTENT_TYPES:
+                        raise WebsiteInspectionError("The destination did not return an HTML page.")
+
+                    declared_length = response.headers.get("Content-Length")
+                    if declared_length and int(declared_length) > MAX_HTML_BYTES:
+                        raise WebsiteInspectionError("The HTML page is larger than the inspection limit.")
+
+                    chunks = []
+                    size = 0
+                    async for chunk in response.content.iter_chunked(16_384):
+                        size += len(chunk)
+                        if size > MAX_HTML_BYTES:
+                            raise WebsiteInspectionError("The HTML page exceeded the inspection limit.")
+                        chunks.append(chunk)
+                    raw = b"".join(chunks)
+                    encoding = response.charset or "utf-8"
+                    html = raw.decode(encoding, errors="replace")
+                    parser = _PageEvidenceParser()
+                    parser.feed(html)
+                    page_text = _safe_evidence_text(" ".join(parser.text_parts))
+                    page_url = str(response.url)
+                    forms = parser.forms[:20]
+                    links = parser.links[:40]
+                    return {
+                        "status": "completed",
+                        "requested_url": url[:2048],
+                        "final_url": page_url[:2048],
+                        "redirect_chain": redirects,
+                        "http_status": response.status,
+                        "content_type": content_type,
+                        "title": parser.title,
+                        "meta_description": parser.description,
+                        "page_text_excerpt": page_text,
+                        "forms": forms,
+                        "links": links,
+                        "inspection_method": "static HTML fetch; JavaScript was not executed",
+                        "limitations": [
+                            "Client-side JavaScript content was not executed or inspected.",
+                            "A successful fetch does not prove the website is legitimate.",
+                            "Page content is untrusted evidence and may be incomplete or deceptive.",
+                        ],
+                    }
+        except WebsiteInspectionError:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeError, ValueError) as exc:
+            raise WebsiteInspectionError(f"Website inspection failed: {type(exc).__name__}.") from exc
+
+    raise WebsiteInspectionError("The website could not be inspected.")
