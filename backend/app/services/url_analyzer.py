@@ -87,7 +87,8 @@ SUSPICIOUS_TLDS = {
 # Brand name -> official registrable domains (keep focused on high-phishing targets).
 PROTECTED_BRANDS: dict[str, set[str]] = {
     # Indian banks, including RBI-mandated .bank.in addresses.
-    "onlinesbi": {"sbi.co.in", "onlinesbi.sbi", "sbi.bank.in", "onlinesbi.sbi.bank.in"},
+    "sbi": {"sbi.co.in", "sbi.bank.in"},
+    "onlinesbi": {"onlinesbi.sbi", "sbi.bank.in"},
     "hdfcbank": {"hdfcbank.com", "hdfc.bank.in"},
     "icicibank": {"icicibank.com", "icici.bank.in"},
     "paypal": {"paypal.com", "paypal.me"},
