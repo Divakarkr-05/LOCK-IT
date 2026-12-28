@@ -85,6 +85,23 @@ export interface AdInfo {
   claim_analysis_note: string;
 }
 
+export interface WebsiteInspection {
+  status: 'completed' | 'unavailable' | 'blocked' | 'error';
+  requested_url: string | null;
+  final_url: string | null;
+  redirect_chain: string[];
+  http_status: number | null;
+  content_type: string | null;
+  title: string | null;
+  meta_description: string | null;
+  page_text_excerpt: string | null;
+  forms: Array<{ action: string; method: string; fields: Array<{ type: string; name: string }> }>;
+  links: string[];
+  inspection_method: string | null;
+  limitations: string[];
+  message: string | null;
+}
+
 export interface AnalyzeResponse {
   analysis_mode: AnalysisMode;
   risk_score: number;
@@ -94,6 +111,7 @@ export interface AnalyzeResponse {
   summary: string;
   safety_disclaimer: string;
   domain_info: DomainInfo | null;
+  website_inspection: WebsiteInspection | null;
   ad_info: AdInfo | null;
   warning_signs: Finding[];
   security_observations: Finding[];
