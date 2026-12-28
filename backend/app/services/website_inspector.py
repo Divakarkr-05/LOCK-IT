@@ -106,7 +106,7 @@ class _PageEvidenceParser(HTMLParser):
 
 def _safe_evidence_text(value: str, limit: int = 12000) -> str:
     # Page text is untrusted prompt input; remove control characters and bound it.
-    cleaned = re.sub(r"[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f]", " ", value)
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", value)
     return " ".join(cleaned.split())[:limit]
 
 
