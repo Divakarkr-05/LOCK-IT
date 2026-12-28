@@ -859,17 +859,17 @@ def analyze_url_patterns(
 
     security_observations.append(
         Finding(
-            id="no_live_fetch_ssrf_safe",
-            title="Analyzed safely without visiting the target URL",
+            id="url_structure_prechecked",
+            title="URL structure checked before page inspection",
             description=(
-                "LOCK-IT inspected the link structure without fetching the remote webpage or executing scripts, "
-                "preventing accidental triggers, tracking pixels, or unsafe redirects."
+                "LOCK-IT completed its initial URL parsing and structural checks. Any later live website inspection "
+                "is performed separately with destination validation and bounded static HTML fetching."
             ),
             severity="info",
             source="VERIFIED",
             category="ssrf_protection",
             score_impact=0,
-            evidence="Zero outbound connections made to target host",
+            evidence="Initial URL parsing and structural checks completed",
         )
     )
 
