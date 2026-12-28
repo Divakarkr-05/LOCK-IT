@@ -29,7 +29,8 @@ class _PinnedResolver(aiohttp.abc.AbstractResolver):
         self.addresses = addresses
 
     async def resolve(self, host: str, port: int = 0, family: int = 0):
-        normalized_host = host.encode("idna").decode("ascii").lower().rstrip(".")\n        if normalized_host != self.hostname or not self.addresses:
+        normalized_host = host.encode("idna").decode("ascii").lower().rstrip(".")
+        if normalized_host != self.hostname or not self.addresses:
             raise OSError("Host was not present in the validated DNS pin set.")
         records = []
         for address in self.addresses:
@@ -115,6 +116,9 @@ async def inspect_website(url: str, timeout_seconds: float = 8.0) -> dict:
     downloading assets, or following unvalidated redirects. DNS answers are pinned
     to the public IPs validated before each connection to reduce rebinding risk.
     """
+    initial = urlsplit(url)
+    if initial.username is not None or initial.password is not None:
+        raise WebsiteInspectionError("URLs containing embedded username or password credentials are not fetched.")
     current_url = url
     redirects: list[str] = []
     timeout = aiohttp.ClientTimeout(total=max(2.0, min(timeout_seconds, 12.0)), connect=4.0)
@@ -154,7 +158,18 @@ async def inspect_website(url: str, timeout_seconds: float = 8.0) -> dict:
                             raise WebsiteInspectionError("The website returned a redirect without a destination.")
                         if hop >= MAX_REDIRECTS:
                             raise WebsiteInspectionError("The website exceeded the redirect limit.")
-                        current_url = urljoin(current_url, location)
+                        next_url = urljoin(current_url, location)
+                        current_parts = urlsplit(current_url)
+                        next_parts = urlsplit(next_url)
+                        if next_parts.username is not None or next_parts.password is not None:
+                            raise WebsiteInspectionError("Redirects containing embedded credentials are blocked.")
+                        if current_parts.scheme.lower() == "https" and next_parts.scheme.lower() != "https":
+                            raise WebsiteInspectionError("HTTPS-to-HTTP redirect downgrade was blocked.")
+                        try:
+                            assert_safe_url_target(next_url, check_dns=True)
+                        except SsrfProtectionError as exc:
+                            raise WebsiteInspectionError(f"Blocked unsafe redirect destination: {exc}") from exc
+                        current_url = next_url
                         redirects.append(current_url[:2048])
                         continue
 
