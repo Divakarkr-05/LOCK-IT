@@ -13,7 +13,7 @@ from app.services.security_monitor import log_security_event, sanitize_url_for_l
 from app.services.ssrf_guard import SsrfProtectionError, assert_safe_url_target, parse_ip_literal
 
 # Offline PSL extractor so no outbound HTTP requests are ever triggered.
-_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None)
+_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None, extra_suffixes=("bank.in",))
 
 ALLOWED_SCHEMES = {"http", "https"}
 BLOCKED_SCHEMES = {
@@ -86,6 +86,10 @@ SUSPICIOUS_TLDS = {
 
 # Brand name -> official registrable domains (keep focused on high-phishing targets).
 PROTECTED_BRANDS: dict[str, set[str]] = {
+    # Indian banks, including RBI-mandated .bank.in addresses.
+    "onlinesbi": {"sbi.co.in", "onlinesbi.sbi", "sbi.bank.in", "onlinesbi.sbi.bank.in"},
+    "hdfcbank": {"hdfcbank.com", "hdfc.bank.in"},
+    "icicibank": {"icicibank.com", "icici.bank.in"},
     "paypal": {"paypal.com", "paypal.me"},
     "google": {"google.com", "google.co.uk", "google.co.in", "accounts.google.com", "gmail.com", "youtube.com"},
     "microsoft": {"microsoft.com", "live.com", "outlook.com", "office.com", "microsoftonline.com", "azure.com"},
