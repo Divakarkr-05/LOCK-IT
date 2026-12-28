@@ -25,11 +25,11 @@ class _PinnedResolver(aiohttp.abc.AbstractResolver):
     """Resolve only to IPs that passed LOCK-IT's public-address validation."""
 
     def __init__(self, hostname: str, addresses: list[str]):
-        self.hostname = hostname.lower().rstrip(".")
+        self.hostname = hostname.encode("idna").decode("ascii").lower().rstrip(".")
         self.addresses = addresses
 
     async def resolve(self, host: str, port: int = 0, family: int = 0):
-        if host.lower().rstrip(".") != self.hostname or not self.addresses:
+        normalized_host = host.encode("idna").decode("ascii").lower().rstrip(".")\n        if normalized_host != self.hostname or not self.addresses:
             raise OSError("Host was not present in the validated DNS pin set.")
         records = []
         for address in self.addresses:
