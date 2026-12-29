@@ -15,6 +15,8 @@ from app.services.ssrf_guard import SsrfProtectionError, assert_safe_url_target
 MAX_HTML_BYTES = 512_000
 MAX_REDIRECTS = 4
 ALLOWED_CONTENT_TYPES = {"text/html", "application/xhtml+xml"}
+CHROME_TAGS = {"header", "nav", "footer", "aside"}
+CHROME_ROLES = {"banner", "navigation", "contentinfo", "complementary"}
 
 
 class WebsiteInspectionError(ValueError):
@@ -50,6 +52,8 @@ class _PinnedResolver(aiohttp.abc.AbstractResolver):
 
 
 class _PageEvidenceParser(HTMLParser):
+    """Extract useful visible page evidence while excluding common browser chrome."""
+
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.title = ""
@@ -58,14 +62,26 @@ class _PageEvidenceParser(HTMLParser):
         self.forms: list[dict] = []
         self.links: list[str] = []
         self._in_title = False
-        self._skip_depth = 0
+        self._skip_stack: list[str] = []
         self._current_form: dict | None = None
 
     def handle_starttag(self, tag: str, attrs):
         values = {key.lower(): value or "" for key, value in attrs}
         tag = tag.lower()
-        if tag in {"script", "style", "noscript", "svg"}:
-            self._skip_depth += 1
+        role = values.get("role", "").lower()
+        should_skip = (
+            tag in {"script", "style", "noscript", "svg", "template"}
+            or tag in CHROME_TAGS
+            or role in CHROME_ROLES
+            or "hidden" in values
+            or values.get("aria-hidden", "").lower() == "true"
+        )
+        if self._skip_stack:
+            self._skip_stack.append(tag)
+            return
+        if should_skip:
+            self._skip_stack.append(tag)
+            return
         if tag == "title":
             self._in_title = True
         if tag == "meta" and values.get("name", "").lower() in {"description", "og:description"}:
@@ -76,9 +92,16 @@ class _PageEvidenceParser(HTMLParser):
                 "method": values.get("method", "get").lower(),
                 "fields": [],
             }
-        if tag == "input" and self._current_form is not None:
+        if self._current_form is not None and tag in {"input", "textarea", "select", "button"}:
+            field_type = values.get("type", "").lower()
+            if tag == "input":
+                field_type = field_type or "text"
+            elif tag == "button":
+                field_type = field_type or "button"
+            else:
+                field_type = tag
             self._current_form["fields"].append({
-                "type": values.get("type", "text").lower(),
+                "type": field_type[:40],
                 "name": values.get("name", "")[:80],
             })
         if tag == "a" and values.get("href"):
@@ -88,15 +111,19 @@ class _PageEvidenceParser(HTMLParser):
         tag = tag.lower()
         if tag == "title":
             self._in_title = False
-        if tag in {"script", "style", "noscript", "svg"} and self._skip_depth:
-            self._skip_depth -= 1
+        if self._skip_stack:
+            for index in range(len(self._skip_stack) - 1, -1, -1):
+                if self._skip_stack[index] == tag:
+                    del self._skip_stack[index:]
+                    break
+            return
         if tag == "form" and self._current_form is not None:
             self.forms.append(self._current_form)
             self._current_form = None
 
     def handle_data(self, data: str):
         value = " ".join(data.split())
-        if not value or self._skip_depth:
+        if not value or self._skip_stack:
             return
         if self._in_title:
             self.title = (self.title + " " + value).strip()[:300]
