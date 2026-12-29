@@ -68,7 +68,7 @@ class ReputationResult(BaseModel):
     """Result from external threat-intelligence lookup (Google Safe Browsing)."""
 
     provider: str = "Google Safe Browsing v4"
-    status: Literal["completed", "unavailable", "blocked", "error"]
+    status: Literal["checked_clean", "threat_detected", "unavailable", "error"]
     verified: bool
     threat_types: list[str] = Field(default_factory=list)
     summary: str
@@ -120,7 +120,7 @@ class AdInfo(BaseModel):
 
 
 class WebsiteInspection(BaseModel):
-    status: Literal[\"completed\", \"unavailable\", \"blocked\", \"error\"]
+    status: Literal["completed", "unavailable", "blocked", "error"]
     requested_url: str | None = None
     final_url: str | None = None
     redirect_chain: list[str] = Field(default_factory=list)
