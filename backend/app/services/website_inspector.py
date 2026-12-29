@@ -62,22 +62,25 @@ class _PageEvidenceParser(HTMLParser):
         self.forms: list[dict] = []
         self.links: list[str] = []
         self._in_title = False
-        self._skip_depth = 0
+        self._skip_stack: list[str] = []
         self._current_form: dict | None = None
 
     def handle_starttag(self, tag: str, attrs):
         values = {key.lower(): value or "" for key, value in attrs}
         tag = tag.lower()
         role = values.get("role", "").lower()
-        if (
+        should_skip = (
             tag in {"script", "style", "noscript", "svg", "template"}
             or tag in CHROME_TAGS
             or role in CHROME_ROLES
             or "hidden" in values
             or values.get("aria-hidden", "").lower() == "true"
-        ):
-            self._skip_depth += 1
-        if self._skip_depth:
+        )
+        if self._skip_stack:
+            self._skip_stack.append(tag)
+            return
+        if should_skip:
+            self._skip_stack.append(tag)
             return
         if tag == "title":
             self._in_title = True
@@ -108,9 +111,11 @@ class _PageEvidenceParser(HTMLParser):
         tag = tag.lower()
         if tag == "title":
             self._in_title = False
-        if tag in {"script", "style", "noscript", "svg", "template"} | CHROME_TAGS and self._skip_depth:
-            self._skip_depth -= 1
-        if self._skip_depth:
+        if self._skip_stack:
+            for index in range(len(self._skip_stack) - 1, -1, -1):
+                if self._skip_stack[index] == tag:
+                    del self._skip_stack[index:]
+                    break
             return
         if tag == "form" and self._current_form is not None:
             self.forms.append(self._current_form)
@@ -118,7 +123,7 @@ class _PageEvidenceParser(HTMLParser):
 
     def handle_data(self, data: str):
         value = " ".join(data.split())
-        if not value or self._skip_depth:
+        if not value or self._skip_stack:
             return
         if self._in_title:
             self.title = (self.title + " " + value).strip()[:300]
